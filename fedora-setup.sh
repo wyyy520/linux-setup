@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
 # Fedora x86_64 personal setup. Run as the desktop user with bash.
-# Sources are downloaded from the projects' official repositories.
-# Run with bash fedora-setup.sh [--skip-caelestia | --caelestia-only].
+# Run with bash fedora-setup.sh --cn to use Chinese package mirrors.
 set -Eeuo pipefail
 
 die() { printf '\n错误，%s\n' "$*" >&2; exit 1; }
 step() { printf '\n==> %s\n' "$*"; }
 
 mode=all
-case "${1:-}" in
-    '') ;;
-    --skip-caelestia) mode=terminal ;;
-    --caelestia-only) mode=caelestia ;;
+cn_mode=0
+for argument in "$@"; do
+case "$argument" in
+    --cn) cn_mode=1 ;;
+    --skip-caelestia)
+        [[ $mode == all ]] || die '请只选择一个安装阶段。'
+        mode=terminal ;;
+    --caelestia-only)
+        [[ $mode == all ]] || die '请只选择一个安装阶段。'
+        mode=caelestia ;;
     -h|--help)
         printf '%s\n' \
-            '运行方式 bash fedora-setup.sh [--skip-caelestia | --caelestia-only]' \
+            '运行方式 bash fedora-setup.sh [--cn] [--skip-caelestia | --caelestia-only]' \
             '默认安装全部软件和终端配置，然后打开 Caelestia KDE 官方安装菜单。' \
+            '--cn              使用清华 Fedora/PyPI、npmmirror 和 GitHub 下载加速' \
+            'GitHub 加速默认使用第三方 gh-proxy.org，可用 FEDORA_GITHUB_PROXY 指定 HTTPS 地址。' \
             '--skip-caelestia  安装软件和终端配置' \
             '--caelestia-only  在完成终端配置后单独运行 KDE 美化阶段'
         exit 0 ;;
-    *) die "未知参数 $1。请运行 bash fedora-setup.sh --help" ;;
+    *) die "未知参数 $argument。请运行 bash fedora-setup.sh --help" ;;
 esac
-(( $# <= 1 )) || die '每次最多指定一个选项。'
+done
 [[ $(uname -s) == Linux ]] || die '请将此文件复制到 Fedora 后运行。'
 (( EUID != 0 )) || die '请使用桌面登录用户执行 bash fedora-setup.sh，安装时会调用 sudo。'
 [[ -r /etc/os-release ]] || die '找不到 /etc/os-release。'
@@ -48,13 +55,11 @@ if [[ $mode != terminal ]]; then
 fi
 
 sudo -v
-sudo dnf install -y curl ca-certificates git python3 util-linux
 
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fedora-personal-setup"
 dotfiles_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles"
 data_dir="$HOME/.local/share/fedora-personal-setup"
 dotfiles_dir="$data_dir/dotfiles"
-font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/JetBrainsMonoNerd"
 mkdir -p "$state_dir" "$data_dir"
 exec 8>"$state_dir/setup.lock"
 flock -n 8 || die '另一个 Fedora 配置脚本正在运行。'
@@ -97,8 +102,145 @@ put_file() {
     mv -fT -- "$temporary" "$HOME/$relative"
 }
 
+configure_fedora_mirror() {
+    step '配置清华 Fedora 镜像并备份仓库设置'
+    local release=${VERSION_ID:-} repo section source_file
+    [[ $release =~ ^[0-9]+$ ]] || die '清华源配置需要 Fedora 正式发行版的版本号。'
+    command -v curl >/dev/null || die '需要 curl，请先安装 Fedora 的 curl 软件包。'
+    # 确认镜像提供当前版本，避免给已归档的版本写入失效地址。
+    curl --fail --silent --show-error --location --head --connect-timeout 15 --max-time 30 \
+        "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/$release/Everything/x86_64/os/repodata/repomd.xml" >/dev/null
+    mkdir -p "$backup_dir/system"
+    cat > "$work_dir/fedora-cn.repo" <<'REPO'
+[fedora]
+baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/$releasever/Everything/$basearch/os/
+metalink=
+mirrorlist=
+
+[updates]
+baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/$releasever/Everything/$basearch/
+metalink=
+mirrorlist=
+REPO
+    if (( release >= 44 )); then
+        repo=/etc/dnf/repos.override.d/90-fedora-personal-cn.repo
+        [[ ! -e $repo ]] || sudo cp -p -- "$repo" "$backup_dir/system/fedora-cn-override.repo"
+        sudo mkdir -p /etc/dnf/repos.override.d
+        sudo install -m 644 "$work_dir/fedora-cn.repo" "$repo"
+    else
+        # 较早的 DNF 版本直接修改原文件，保留签名检查及其他仓库节。
+        for section in fedora updates; do
+            if [[ $section == fedora ]]; then
+                repo=/etc/yum.repos.d/fedora.repo
+            else
+                repo=/etc/yum.repos.d/fedora-updates.repo
+            fi
+            [[ -f $repo ]] || die "找不到 Fedora 仓库文件 $repo。"
+            source_file="$work_dir/$(basename "$repo")"
+            sudo cp -p -- "$repo" "$backup_dir/system/$(basename "$repo")"
+            awk -v target="$section" '
+                FNR == NR {
+                    if ($0 == "[" target "]") { selected = 1; next }
+                    if ($0 ~ /^\[/) selected = 0
+                    if (selected && /^baseurl=/) replacement = $0
+                    next
+                }
+                /^\[/ {
+                    active = ($0 == "[" target "]")
+                    print
+                    if (active) { print replacement; found = 1 }
+                    next
+                }
+                active && /^[[:space:]]*#?[[:space:]]*(baseurl|metalink|mirrorlist)[[:space:]]*=/ { next }
+                { print }
+                END { if (!found || !replacement) exit 1 }
+            ' "$work_dir/fedora-cn.repo" "$repo" > "$source_file"
+            sudo install -m 644 "$source_file" "$repo"
+        done
+    fi
+}
+
+configure_download_mirrors() {
+    step '配置安装过程中的 GitHub、npm、Python 和 Rust 下载源'
+    local proxy=${FEDORA_GITHUB_PROXY:-https://gh-proxy.org} count tool
+    proxy=${proxy%/}
+    [[ $proxy == https://* && $proxy != *[$'\r\n\t @?#']* ]] \
+        || die 'FEDORA_GITHUB_PROXY 应填写 HTTPS 加速站地址。'
+    export FEDORA_GITHUB_PROXY="$proxy"
+    export NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
+    export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+    export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
+    export RUSTUP_DIST_SERVER=https://rsproxy.cn
+    export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+
+    # Git 环境配置只对当前安装进程及其子进程生效。
+    count=${GIT_CONFIG_COUNT:-0}
+    [[ $count =~ ^[0-9]+$ ]] || die 'GIT_CONFIG_COUNT 格式无效。'
+    export "GIT_CONFIG_KEY_$count=url.$proxy/https://github.com/.insteadOf"
+    export "GIT_CONFIG_VALUE_$count=https://github.com/"
+    export GIT_CONFIG_COUNT=$((count + 1))
+    export GIT_TERMINAL_PROMPT=0
+
+    # 上游安装器、Zinit 和 Neovim 的子进程也使用这些下载入口。
+    mkdir -p "$work_dir/network-bin"
+    cat > "$work_dir/network-bin/download-wrapper" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+tool=${0##*/}
+arguments=()
+for argument in "$@"; do
+    case "$argument" in
+        https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*)
+            argument="$FEDORA_GITHUB_PROXY/$argument" ;;
+        https://sh.rustup.rs|https://sh.rustup.rs/)
+            argument=https://rsproxy.cn/rustup-init.sh ;;
+    esac
+    arguments+=("$argument")
+done
+exec "/usr/bin/$tool" "${arguments[@]}"
+WRAPPER
+    chmod 755 "$work_dir/network-bin/download-wrapper"
+    for tool in curl wget; do
+        ln -s download-wrapper "$work_dir/network-bin/$tool"
+    done
+    export PATH="$work_dir/network-bin:$PATH"
+    printf 'GitHub 公开资源使用第三方加速服务 %s\n' "$proxy"
+
+    # Cargo 的依赖源配置保留已有用户配置。
+    python3 - "$HOME/.cargo/config" "$HOME/.cargo/config.toml" "$work_dir/cargo-cn.toml" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+legacy, current, output = map(Path, sys.argv[1:])
+source = legacy if legacy.exists() else current
+text = source.read_text(encoding="utf-8") if source.exists() else ""
+config = tomllib.loads(text)
+if config.get("source") or config.get("registries"):
+    print("沿用已有 Cargo 源配置。")
+else:
+    addition = '\n[source.crates-io]\nreplace-with = "rsproxy-sparse"\n\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n'
+    output.write_text(text + addition, encoding="utf-8")
+PY
+    if [[ -f "$work_dir/cargo-cn.toml" ]]; then
+        if [[ -f $HOME/.cargo/config ]]; then
+            put_file "$work_dir/cargo-cn.toml" .cargo/config
+        else
+            put_file "$work_dir/cargo-cn.toml" .cargo/config.toml
+        fi
+    fi
+}
+
+if (( cn_mode )); then
+    configure_fedora_mirror
+fi
+sudo dnf install -y curl ca-certificates git python3 util-linux
+if (( cn_mode )); then
+    configure_download_mirrors
+fi
+
 configure_terminal() {
-    step '应用 JetBrains Mono Nerd Font 15、Tokyo Night 和 Zsh 设置'
+    step '应用 JetBrains Mono 15、Tokyo Night 和 Zsh 设置'
     starship preset tokyo-night -o "$work_dir/starship.toml"
     put_file "$work_dir/starship.toml" .config/starship.toml
 
@@ -109,6 +251,15 @@ configure_terminal() {
 export PATH="$HOME/.local/bin:$PATH"
 export STARSHIP_CONFIG="$HOME/.config/starship.toml"
 ZSH
+    if (( cn_mode )); then
+        cat >> "$work_dir/zshrc" <<'ZSH'
+export NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
+export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+export RUSTUP_DIST_SERVER=https://rsproxy.cn
+export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+ZSH
+    fi
     python3 - "$dotfiles_dir/.zshrc" >> "$work_dir/zshrc" <<'PY'
 from pathlib import Path
 import re
@@ -136,7 +287,7 @@ PY
     cat >> "$work_dir/kitty.conf" <<'KITTY'
 
 # Fedora personal overrides.
-font_family JetBrainsMono Nerd Font
+font_family JetBrains Mono
 bold_font auto
 italic_font auto
 bold_italic_font auto
@@ -181,34 +332,39 @@ if [[ $mode != caelestia ]]; then
     for relative in .zshrc .config/kitty/kitty.conf .config/starship.toml .config/zsh/prompt-starship.zsh; do
         backup_file "$relative"
     done
+    if (( cn_mode )) && ! command -v starship >/dev/null; then
+        step '通过 GitHub 加速安装 Starship'
+        download https://github.com/starship/starship/releases/latest/download/starship-x86_64-unknown-linux-musl.tar.gz "$work_dir/starship.tar.gz"
+        tar -xzf "$work_dir/starship.tar.gz" -C "$work_dir" starship
+        mkdir -p "$HOME/.local/bin"
+        install -m 755 "$work_dir/starship" "$HOME/.local/bin/starship"
+    fi
+    export PATH="$HOME/.local/bin:$PATH"
     DOTFILES_DIR="$dotfiles_dir" DOTFILES_REPO=https://github.com/CodeOpsHQ/dotfiles.git \
         bash "$dotfiles_dir/bootstrap.sh" --yes --no-gui --prompt starship
     export PATH="$HOME/.local/bin:$PATH"
 
     step '安装 Bun 和 uv'
     npm install --global --prefix "$HOME/.local" bun
-    download https://astral.sh/uv/install.sh "$work_dir/uv-install.sh"
-    UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$work_dir/uv-install.sh"
+    if (( cn_mode )); then
+        python3 -m venv "$data_dir/uv"
+        "$data_dir/uv/bin/python" -m pip install --upgrade uv
+        for tool in uv uvx; do
+            if [[ -e $HOME/.local/bin/$tool && ! -L $HOME/.local/bin/$tool ]]; then
+                backup_file ".local/bin/$tool"
+            fi
+            ln -sfn "$data_dir/uv/bin/$tool" "$HOME/.local/bin/$tool"
+        done
+    else
+        download https://astral.sh/uv/install.sh "$work_dir/uv-install.sh"
+        UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$work_dir/uv-install.sh"
+    fi
     bun --version
     uv --version
 
-    step '安装 JetBrains Mono Nerd Font'
-    download https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip "$work_dir/JetBrainsMono.zip"
-    python3 - "$work_dir/JetBrainsMono.zip" "$font_dir" <<'PY'
-from pathlib import Path, PurePosixPath
-import sys
-from zipfile import ZipFile
-
-target = Path(sys.argv[2])
-target.mkdir(parents=True, exist_ok=True)
-with ZipFile(sys.argv[1]) as archive:
-    fonts = [entry for entry in archive.infolist() if entry.filename.lower().endswith(".ttf")]
-    if not fonts:
-        raise SystemExit("字体下载包中没有 TTF 文件。")
-    for entry in fonts:
-        (target / PurePosixPath(entry.filename).name).write_bytes(archive.read(entry))
-PY
-    fc-cache -f "$font_dir"
+    step 'Install JetBrains Mono through DNF'
+    sudo dnf install -y jetbrains-mono-fonts
+    fc-cache -f
     configure_terminal
 
     step '检查 Zsh 插件安装'
@@ -239,9 +395,15 @@ REPO
     sudo dnf install --refresh -y code
 
     step '安装 Google Chrome 稳定版'
-    download https://dl.google.com/linux/linux_signing_key.pub "$work_dir/google-signing-key.pub"
+    chrome_host=dl.google.com
+    if (( cn_mode )); then chrome_host=dl.google.cn; fi
+    if ! download "https://$chrome_host/linux/linux_signing_key.pub" "$work_dir/google-signing-key.pub"; then
+        download https://dl.google.com/linux/linux_signing_key.pub "$work_dir/google-signing-key.pub"
+    fi
     sudo rpm --import "$work_dir/google-signing-key.pub"
-    download https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm "$work_dir/google-chrome-stable.rpm"
+    if ! download "https://$chrome_host/linux/direct/google-chrome-stable_current_x86_64.rpm" "$work_dir/google-chrome-stable.rpm"; then
+        download https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm "$work_dir/google-chrome-stable.rpm"
+    fi
     sudo dnf install -y "$work_dir/google-chrome-stable.rpm"
 
     step '查询 Clash Verge Rev 最新稳定版 x86_64 RPM'
@@ -304,7 +466,16 @@ if [[ $mode != terminal ]]; then
     step '运行 Caelestia KDE 官方交互式安装器'
     printf '菜单中 Shell / Default shell 请选择 zsh，Packages / Fish shell 可关闭。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
-    download https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh "$work_dir/caelestia-install.sh"
+    caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
+    # Download the actual installer directly, bypassing CN wrappers.
+    if /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 \
+        --output "$work_dir/caelestia-install.sh" "$caelestia_url"; then
+        step 'Direct download succeeded'
+    else
+        step 'Direct download failed; retrying through GitHub proxy'
+        download "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/$caelestia_url" "$work_dir/caelestia-install.sh"
+    fi
+    sh -n "$work_dir/caelestia-install.sh"
     # 安装器需要当前桌面用户、会话环境和 TTY。
     sh "$work_dir/caelestia-install.sh"
     # 在美化阶段结束后再应用一次，保证此时终端符合个人配置。

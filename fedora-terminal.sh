@@ -85,7 +85,17 @@ fi
 starship preset tokyo-night -o "$work/starship.toml"
 
 if [[ $(fc-match --format='%{family}' 'JetBrainsMono Nerd Font') != *'JetBrainsMono Nerd Font'* ]]; then
-    download 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/patched-fonts/JetBrainsMono/Ligatures/Regular/JetBrainsMonoNerdFont-Regular.ttf' "$work/font.ttf"
+    font_path=patched-fonts/JetBrainsMono/Ligatures/Regular/JetBrainsMonoNerdFont-Regular.ttf
+    if ! download "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/$font_path" "$work/font.ttf"; then
+        printf 'Retrying font download through jsDelivr...\n'
+        curl --fail --location --retry 3 --connect-timeout 20 \
+            --output "$work/font.ttf" \
+            "https://cdn.jsdelivr.net/gh/ryanoasis/nerd-fonts@master/$font_path"
+    fi
+    [[ $(fc-scan --format='%{family}' "$work/font.ttf") == *'JetBrainsMono Nerd Font'* ]] || {
+        printf 'Downloaded font failed validation.\n' >&2
+        exit 1
+    }
     font_dir=$data_home/fonts/JetBrainsMonoNerdFont
     mkdir -p -- "$font_dir"
     install -m 644 "$work/font.ttf" "$font_dir/JetBrainsMonoNerdFont-Regular.ttf"

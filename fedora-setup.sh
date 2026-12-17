@@ -54,7 +54,6 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fedora-personal-setup"
 dotfiles_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles"
 data_dir="$HOME/.local/share/fedora-personal-setup"
 dotfiles_dir="$data_dir/dotfiles"
-font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/JetBrainsMonoNerd"
 mkdir -p "$state_dir" "$data_dir"
 exec 8>"$state_dir/setup.lock"
 flock -n 8 || die '另一个 Fedora 配置脚本正在运行。'
@@ -98,7 +97,7 @@ put_file() {
 }
 
 configure_terminal() {
-    step '应用 JetBrains Mono Nerd Font 15、Tokyo Night 和 Zsh 设置'
+    step '应用 JetBrains Mono 15、Tokyo Night 和 Zsh 设置'
     starship preset tokyo-night -o "$work_dir/starship.toml"
     put_file "$work_dir/starship.toml" .config/starship.toml
 
@@ -136,7 +135,7 @@ PY
     cat >> "$work_dir/kitty.conf" <<'KITTY'
 
 # Fedora personal overrides.
-font_family JetBrainsMono Nerd Font
+font_family JetBrains Mono
 bold_font auto
 italic_font auto
 bold_italic_font auto
@@ -192,23 +191,9 @@ if [[ $mode != caelestia ]]; then
     bun --version
     uv --version
 
-    step '安装 JetBrains Mono Nerd Font'
-    download https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip "$work_dir/JetBrainsMono.zip"
-    python3 - "$work_dir/JetBrainsMono.zip" "$font_dir" <<'PY'
-from pathlib import Path, PurePosixPath
-import sys
-from zipfile import ZipFile
-
-target = Path(sys.argv[2])
-target.mkdir(parents=True, exist_ok=True)
-with ZipFile(sys.argv[1]) as archive:
-    fonts = [entry for entry in archive.infolist() if entry.filename.lower().endswith(".ttf")]
-    if not fonts:
-        raise SystemExit("字体下载包中没有 TTF 文件。")
-    for entry in fonts:
-        (target / PurePosixPath(entry.filename).name).write_bytes(archive.read(entry))
-PY
-    fc-cache -f "$font_dir"
+    step 'Install JetBrains Mono through DNF'
+    sudo dnf install -y jetbrains-mono-fonts
+    fc-cache -f
     configure_terminal
 
     step '检查 Zsh 插件安装'
@@ -304,7 +289,16 @@ if [[ $mode != terminal ]]; then
     step '运行 Caelestia KDE 官方交互式安装器'
     printf '菜单中 Shell / Default shell 请选择 zsh，Packages / Fish shell 可关闭。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
-    download https://gh-proxy.org/https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh "$work_dir/caelestia-install.sh"
+    caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
+    # Download the actual installer directly, bypassing CN wrappers.
+    if /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 \
+        --output "$work_dir/caelestia-install.sh" "$caelestia_url"; then
+        step 'Direct download succeeded'
+    else
+        step 'Direct download failed; retrying through GitHub proxy'
+        download "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/$caelestia_url" "$work_dir/caelestia-install.sh"
+    fi
+    sh -n "$work_dir/caelestia-install.sh"
     # 安装器需要当前桌面用户、会话环境和 TTY。
     sh "$work_dir/caelestia-install.sh"
     # 在美化阶段结束后再应用一次，保证此时终端符合个人配置。

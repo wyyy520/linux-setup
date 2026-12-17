@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     printf '%s\n' 'Usage: bash fedora-terminal.sh' \
-        'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Uses existing system fonts.' \
+        'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Installs JetBrains Mono through DNF.' \
         'FEDORA_GITHUB_PROXY defaults to https://gh-proxy.org. Set to direct for direct downloads.'
     exit 0
 fi
@@ -49,7 +49,7 @@ replace_config() {
 
 printf '\nInstalling terminal packages...\n'
 sudo dnf install -y --setopt=install_weak_deps=False \
-    kitty zsh fzf git-core curl ca-certificates util-linux-user tar
+    kitty zsh fzf git-core curl ca-certificates util-linux-user tar jetbrains-mono-fonts
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
 
 for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
@@ -85,7 +85,7 @@ fi
 starship preset tokyo-night -o "$work/starship.toml"
 
 cat > "$work/kitty.conf" <<'KITTY'
-font_family monospace
+font_family JetBrains Mono
 font_size 15.0
 bold_font auto
 italic_font auto

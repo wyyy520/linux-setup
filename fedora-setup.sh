@@ -304,7 +304,7 @@ if [[ $mode != terminal ]]; then
     step '运行 Caelestia KDE 官方交互式安装器'
     printf '菜单中 Shell / Default shell 请选择 zsh，Packages / Fish shell 可关闭。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
-    download https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh "$work_dir/caelestia-install.sh"
+    download https://gh-proxy.org/https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh "$work_dir/caelestia-install.sh"
     # 安装器需要当前桌面用户、会话环境和 TTY。
     sh "$work_dir/caelestia-install.sh"
     # 在美化阶段结束后再应用一次，保证此时终端符合个人配置。

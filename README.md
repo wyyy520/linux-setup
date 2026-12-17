@@ -10,9 +10,11 @@
 curl -fL https://gh-proxy.org/https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-setup.sh -o setup.sh && bash setup.sh
 ```
 
-在菜单中使用方向键移动，按空格勾选或取消，按回车确认，按 `q` 退出。软件默认未勾选，可选择 Neovim、Git、Node.js、Bun、Python、uv、Chrome、Clash Verge Rev、VS Code、TeXstudio 和 Caelestia KDE。
+在菜单中使用方向键移动，按空格勾选或取消，按回车确认，按 `q` 退出。软件默认未勾选，可选择 Neovim、Git、Node.js、Bun、Python、uv、Chrome、Clash Verge Rev、VS Code、TeXstudio、Caelestia KDE、KVM 和 Steam。
 
 终端基础配置包括 Kitty、Zsh、补全和提示插件、Starship Tokyo Night、JetBrains Mono 字体及 15 号字号。Git 和 Python 等工具也可能作为安装过程的依赖安装，Bun 需要 Node.js。
+
+完整版还会安装 btop、ripgrep、fd、fastfetch，以及 Fcitx 5 和雾凇拼音。输入法配置完成后注销并重新登录，可通过输入法切换键切换英文和雾凇拼音。选择 KVM 会安装虚拟机管理器并启用 libvirt。选择 Steam 会通过 Flathub 安装到当前用户。
 
 如需使用国内镜像，下载脚本后运行。
 

@@ -45,8 +45,8 @@ command -v sudo >/dev/null || die '需要已配置 sudo 权限的普通用户。
 declare -A selected=()
 if [[ $mode != caelestia ]]; then
     [[ -t 0 && -t 1 ]] || die '软件选择需要交互式终端。'
-    labels=('Neovim' 'Git' 'Node.js' 'Bun' 'Python' 'uv' 'Google Chrome' 'Clash Verge Rev' 'VS Code' 'TeXstudio' 'Caelestia KDE')
-    keys=(nvim git node bun python uv chrome clash vscode texstudio caelestia)
+    labels=('Neovim' 'Git' 'Node.js' 'Bun' 'Python' 'uv' 'Google Chrome' 'Clash Verge Rev' 'VS Code' 'TeXstudio' 'Caelestia KDE' 'KVM / virt-manager' 'Steam')
+    keys=(nvim git node bun python uv chrome clash vscode texstudio caelestia kvm steam)
     index=0
     original_stty=$(stty -g)
     trap 'stty "$original_stty"; printf "\033[?25h\n"' EXIT
@@ -292,6 +292,69 @@ if [[ $mode != caelestia ]]; then
     fi
     bash "$terminal_script"
     export PATH="$HOME/.local/bin:$PATH"
+    step '安装常用终端工具和中文输入法'
+    sudo dnf install -y btop ripgrep fd-find fastfetch \
+        fcitx5 fcitx5-rime fcitx5-configtool fcitx5-gtk fcitx5-qt librime-lua
+    step '下载并部署雾凇拼音'
+    rime_repo=https://github.com/iDvel/rime-ice.git
+    if ! git -c credential.helper= clone --depth 1 "$rime_repo" "$work_dir/rime-ice"; then
+        rm -rf -- "$work_dir/rime-ice"
+        git -c credential.helper= clone --depth 1 \
+            "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/$rime_repo" "$work_dir/rime-ice"
+    fi
+    rime_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/rime"
+    if [[ -d $rime_dir ]]; then
+        cp -a -- "$rime_dir" "$backup_dir/rime"
+    fi
+    mkdir -p "$rime_dir"
+    (cd "$work_dir/rime-ice" && tar --exclude=.git -cf - .) | (cd "$rime_dir" && tar -xf -)
+    cat > "$rime_dir/default.custom.yaml" <<'RIME'
+patch:
+  schema_list:
+    - schema: rime_ice
+RIME
+    if command -v rime_deployer >/dev/null 2>&1; then
+        rime_deployer --build "$rime_dir" /usr/share/rime-data
+    fi
+    mkdir -p "$HOME/.config/fcitx5"
+    backup_file .config/fcitx5/profile
+    cat > "$work_dir/fcitx5-profile" <<'PROFILE'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=rime
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=rime
+Layout=
+
+[GroupOrder]
+0=Default
+PROFILE
+    put_file "$work_dir/fcitx5-profile" .config/fcitx5/profile
+    if [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* && ${XDG_SESSION_TYPE:-} == wayland ]]; then
+        backup_file .config/kwinrc
+        if [[ -f /usr/share/applications/fcitx5-wayland-launcher.desktop ]]; then
+            fcitx_desktop=/usr/share/applications/fcitx5-wayland-launcher.desktop
+        else
+            fcitx_desktop=/usr/share/applications/org.fcitx.Fcitx5.desktop
+        fi
+        [[ -f $fcitx_desktop ]] || die '找不到 Fcitx 5 的桌面启动文件。'
+        kwriteconfig6 --file kwinrc --group Wayland --key InputMethod "$fcitx_desktop"
+    elif [[ -f /usr/share/applications/org.fcitx.Fcitx5.desktop ]]; then
+        mkdir -p "$HOME/.config/autostart" "$HOME/.config/environment.d"
+        cp -f /usr/share/applications/org.fcitx.Fcitx5.desktop "$HOME/.config/autostart/"
+        cat > "$work_dir/fcitx5-env.conf" <<'ENV'
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+ENV
+        put_file "$work_dir/fcitx5-env.conf" .config/environment.d/fcitx5.conf
+    fi
     packages=()
     [[ ${selected[git]:-0} == 1 ]] && packages+=(git)
     [[ ${selected[node]:-0} == 1 || ${selected[bun]:-0} == 1 ]] && packages+=(nodejs npm)
@@ -301,6 +364,18 @@ if [[ $mode != caelestia ]]; then
     [[ ${selected[uv]:-0} == 1 && $cn_mode == 1 ]] && packages+=(python3-pip)
     [[ ${selected[clash]:-0} == 1 ]] && packages+=(xdg-user-dirs)
     if (( ${#packages[@]} )); then sudo dnf install -y "${packages[@]}"; fi
+    if [[ ${selected[kvm]:-0} == 1 ]]; then
+        step '安装 KVM 和虚拟机管理器'
+        sudo dnf install -y qemu-kvm libvirt virt-install virt-manager
+        sudo systemctl enable --now libvirtd
+        sudo usermod -aG libvirt "$(id -un)"
+    fi
+    if [[ ${selected[steam]:-0} == 1 ]]; then
+        step '通过 Flathub 安装 Steam'
+        sudo dnf install -y flatpak
+        flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+        flatpak install --user -y flathub com.valvesoftware.Steam
+    fi
     if [[ ${selected[bun]:-0} == 1 ]]; then
         npm install --global --prefix "$HOME/.local" bun
     fi

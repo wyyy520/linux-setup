@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     printf '%s\n' 'Usage: bash fedora-terminal.sh' \
-        'Installs Kitty, Zsh, five plugins, Starship Tokyo Night and JetBrains Mono Nerd Font.' \
+        'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Uses existing system fonts.' \
         'FEDORA_GITHUB_PROXY defaults to https://gh-proxy.org. Set to direct for direct downloads.'
     exit 0
 fi
@@ -49,7 +49,7 @@ replace_config() {
 
 printf '\nInstalling terminal packages...\n'
 sudo dnf install -y --setopt=install_weak_deps=False \
-    kitty zsh fzf git-core curl ca-certificates fontconfig util-linux-user tar
+    kitty zsh fzf git-core curl ca-certificates util-linux-user tar
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
 
 for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
@@ -84,26 +84,8 @@ if ! command -v starship >/dev/null 2>&1; then
 fi
 starship preset tokyo-night -o "$work/starship.toml"
 
-if [[ $(fc-match --format='%{family}' 'JetBrainsMono Nerd Font') != *'JetBrainsMono Nerd Font'* ]]; then
-    font_path=patched-fonts/JetBrainsMono/Ligatures/Regular/JetBrainsMonoNerdFont-Regular.ttf
-    if ! download "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/$font_path" "$work/font.ttf"; then
-        printf 'Retrying font download through jsDelivr...\n'
-        curl --fail --location --retry 3 --connect-timeout 20 \
-            --output "$work/font.ttf" \
-            "https://cdn.jsdelivr.net/gh/ryanoasis/nerd-fonts@master/$font_path"
-    fi
-    [[ $(fc-scan --format='%{family}' "$work/font.ttf") == *'JetBrainsMono Nerd Font'* ]] || {
-        printf 'Downloaded font failed validation.\n' >&2
-        exit 1
-    }
-    font_dir=$data_home/fonts/JetBrainsMonoNerdFont
-    mkdir -p -- "$font_dir"
-    install -m 644 "$work/font.ttf" "$font_dir/JetBrainsMonoNerdFont-Regular.ttf"
-    fc-cache -f "$font_dir"
-fi
-
 cat > "$work/kitty.conf" <<'KITTY'
-font_family JetBrainsMono Nerd Font
+font_family monospace
 font_size 15.0
 bold_font auto
 italic_font auto

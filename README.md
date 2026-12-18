@@ -52,6 +52,10 @@ curl -fL https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-termi
 
 DNF 分为下载和安装事务两个阶段，`q`、`s` 在下载阶段生效。显示 `Applying downloaded RPM packages` 后会等待事务完成。启动脚本所需的 curl、Python、Git 核心等基础依赖先安装，之后启用快捷键。
 
+启动时先检查基础依赖是否已安装，全部齐全就跳过启动阶段的 DNF 调用。完整版自动检测到 GitHub 需要国内加速时，缺失基础依赖的下载也使用临时清华 Fedora 仓库参数。`--cn` 在两个脚本中都为启动依赖启用这些参数。错误信息会包含停止行号和退出码。
+
+Git 克隆保存官方远程地址，通过当前进程的 Git 配置使用加速站。旧安装中保存的本加速站远程地址，在切换直连后也会转换为官方地址。
+
 终端软件和插件逐项处理。KVM、输入法等带配套配置的组件以任务为单位跳过。跳过插件或 Starship 后，生成的 Zsh 配置会检查相应文件或命令是否存在。已完成的软件安装会保留。
 
 Caelestia 菜单继续使用原来的按键。进入实际下载阶段后，外层终端转发器接管 `q`、`s`，下载结束后交还给菜单。并行下载时 `q` 跳过当前登记的一项，`s` 会让正在下载的任务采用新网络重试。上游缺少被跳过的必要依赖时，后续步骤仍可能报错，可以在其错误菜单中选择 `Ignore` 继续。
@@ -197,3 +201,5 @@ python3 -m unittest discover -s tests -v
 ```
 
 Windows 开发环境会跳过 Linux PTY 实际按键测试。Fedora 中的真实终端按键、sudo 下载取消和 Caelestia 转发器仍需要实机验证。
+
+语法回归同时检查三个 Bash 文件、Python 控制器、内嵌 Python 和生成的 Bash 包装器，并检查脚本使用无 BOM 的 LF 换行。启动回归验证已安装依赖跳过 DNF、仅安装缺失依赖以及国内源参数保留 Fedora 版本变量。生成的 Zsh 配置在 Fedora 安装阶段通过 `zsh -n` 检查。

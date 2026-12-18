@@ -36,6 +36,16 @@ def process_start(pid):
 def clone_destination(arguments):
     if "clone" not in arguments:
         return None
+    working_directory = Path.cwd()
+    prefix = iter(arguments[:arguments.index("clone")])
+    for argument in prefix:
+        directory = None
+        if argument == "-C":
+            directory = next(prefix, None)
+        elif argument.startswith("-C"):
+            directory = argument[2:]
+        if directory:
+            working_directory = (working_directory / directory).absolute()
     options_with_value = {"-o", "--origin", "-b", "--branch", "-u", "--upload-pack",
                           "--template", "--reference", "--reference-if-able",
                           "--separate-git-dir", "-c", "--config", "-j", "--jobs",
@@ -56,12 +66,12 @@ def clone_destination(arguments):
         elif not argument.startswith("-"):
             positional.append(argument)
     if len(positional) == 2:
-        return Path(positional[1]).absolute()
+        return (working_directory / positional[1]).absolute()
     if len(positional) == 1 and positional[0].startswith("https://"):
         name = urlsplit(positional[0]).path.rstrip("/").rsplit("/", 1)[-1]
         name = name.removesuffix(".git")
         if name and name not in (".", ".."):
-            return Path(name).absolute()
+            return (working_directory / name).absolute()
     return None
 
 
@@ -89,7 +99,9 @@ def command_for(kind, arguments, mode):
     for index in range(count):
         key = environment.pop(f"GIT_CONFIG_KEY_{index}", "")
         value = environment.pop(f"GIT_CONFIG_VALUE_{index}", "")
-        if key == f"url.{proxy}/https://github.com/.insteadOf":
+        if (key, value) in (
+                (f"url.{proxy}/https://github.com/.insteadOf", "https://github.com/"),
+                ("url.https://github.com/.insteadOf", f"{proxy}/https://github.com/")):
             continue
         settings.append((key, value))
     environment["GIT_CONFIG_COUNT"] = str(len(settings))
@@ -101,13 +113,19 @@ def command_for(kind, arguments, mode):
         environment[f"GIT_CONFIG_KEY_{index}"] = f"url.{proxy}/https://github.com/.insteadOf"
         environment[f"GIT_CONFIG_VALUE_{index}"] = "https://github.com/"
         environment["GIT_CONFIG_COUNT"] = str(index + 1)
+    else:
+        # Older checkouts may have stored the accelerated URL as their origin.
+        index = len(settings)
+        environment[f"GIT_CONFIG_KEY_{index}"] = "url.https://github.com/.insteadOf"
+        environment[f"GIT_CONFIG_VALUE_{index}"] = f"{proxy}/https://github.com/"
+        environment["GIT_CONFIG_COUNT"] = str(index + 1)
 
     authenticated = any("authorization:" in arg.lower() or arg in
                         ("--user", "-u", "--oauth2-bearer") for arg in arguments)
     for index, argument in enumerate(arguments):
         if argument.startswith(proxy + "/https://"):
             argument = argument[len(proxy) + 1:]
-        if mode == "cn" and not authenticated and argument.startswith((
+        if mode == "cn" and kind != "git" and not authenticated and argument.startswith((
                 "https://github.com/", "https://raw.githubusercontent.com/",
                 "https://api.github.com/")):
             argument = proxy + "/" + argument
@@ -132,7 +150,7 @@ def command_for(kind, arguments, mode):
     if kind in ("dnf", "dnf-apply"):
         base = ("https://mirrors.tuna.tsinghua.edu.cn/fedora" if mode == "cn" else
                 "https://download.fedoraproject.org/pub/fedora/linux")
-        options = []
+        options = ["--setopt=keepcache=True"]
         for repo, path in (("fedora", "releases/$releasever/Everything/$basearch/os/"),
                            ("updates", "updates/$releasever/Everything/$basearch/")):
             options += [f"--setopt={repo}.baseurl={base}/{path}",
@@ -202,8 +220,8 @@ def run_download(directory, kind, arguments):
     else:
         candidate = None
     if candidate is not None:
-        if (not candidate.exists() and not candidate.is_symlink()) or (
-                candidate.is_dir() and not any(candidate.iterdir())):
+        if not candidate.is_symlink() and (not candidate.exists() or (
+                candidate.is_dir() and not any(candidate.iterdir()))):
             clone_target = candidate
     label = download_label(kind, arguments)
     job.write_text(json.dumps({"label": label, "pid": os.getpid(),

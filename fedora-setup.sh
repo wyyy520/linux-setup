@@ -144,7 +144,7 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
-trap 'printf "\n配置在第 %s 行停止。已完成的安装会保留，可修正报错后重试。\n备份目录 %s\n" "$LINENO" "$backup_dir" >&2' ERR
+trap 'status=$?; printf "\n配置在第 %s 行停止，退出码 %s。已完成的安装会保留，可修正报错后重试。\n备份目录 %s\n" "$LINENO" "$status" "$backup_dir" >&2; exit "$status"' ERR
 
 github_url() {
     if (( ${github_proxy_mode:-$cn_mode} )); then
@@ -338,9 +338,31 @@ PY
     fi
 }
 
-# Bootstrap curl before probing mirrors. The initial transaction uses the existing repositories.
+# Check installed RPMs before asking DNF to load repository metadata.
+bootstrap_packages() {
+    local package repo path
+    local -a missing=() options=()
+    for package in "$@"; do
+        if ! rpm -q "$package" >/dev/null 2>&1; then missing+=("$package"); fi
+    done
+    if (( ${#missing[@]} == 0 )); then return 0; fi
+    if (( ${github_proxy_mode:-$cn_mode} )); then
+        for repo in fedora updates; do
+            if [[ $repo == fedora ]]; then
+                path='releases/$releasever/Everything/$basearch/os/'
+            else
+                path='updates/$releasever/Everything/$basearch/'
+            fi
+            options+=("--setopt=$repo.baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora/$path"
+                "--setopt=$repo.metalink=" "--setopt=$repo.mirrorlist=")
+        done
+    fi
+    sudo dnf "${options[@]}" install -y --setopt=install_weak_deps=False "${missing[@]}"
+}
+
+# curl is required before probing GitHub or checking mirror availability.
 if ! command -v curl >/dev/null || ! rpm -q ca-certificates >/dev/null 2>&1; then
-    sudo dnf install -y curl ca-certificates
+    bootstrap_packages curl ca-certificates
 fi
 github_proxy_mode=$cn_mode
 if (( ! github_proxy_mode )); then
@@ -359,7 +381,7 @@ fi
 if (( cn_mode )); then
     configure_fedora_mirror
 fi
-sudo dnf install -y curl ca-certificates git-core python3 util-linux
+bootstrap_packages curl ca-certificates git-core python3 util-linux
 if (( github_proxy_mode )); then
     configure_download_mirrors
 fi
@@ -502,9 +524,11 @@ ENV
         run_component steam install_steam
     fi
     install_bun() {
-        controlled_download npm pack @oven/bun-linux-x64 --pack-destination "$work_dir"
         mkdir -p "$work_dir/bun"
-        tar -xzf "$work_dir"/oven-bun-linux-x64-*.tgz -C "$work_dir/bun" package/bin/bun
+        controlled_download npm pack @oven/bun-linux-x64 --pack-destination "$work_dir/bun"
+        local -a archives=("$work_dir"/bun/oven-bun-linux-x64-*.tgz)
+        [[ ${#archives[@]} == 1 && -f ${archives[0]} ]] || die 'Bun 安装包数量异常。'
+        tar -xzf "${archives[0]}" -C "$work_dir/bun" package/bin/bun
         install -m 755 "$work_dir/bun/package/bin/bun" "$HOME/.local/bin/bun"
         ln -sfn bun "$HOME/.local/bin/bunx"
     }

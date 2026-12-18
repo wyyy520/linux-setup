@@ -406,6 +406,51 @@ control_initialize "$initial_network"
 mkdir -p "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"
 
+check_kde_linkage() {
+    local program output status failed=0
+    local report="$backup_dir/kde-linkage.log"
+    printf '\n=== KDE linkage check %s ===\n' "$(date -Iseconds)" >> "$report"
+    for program in /usr/libexec/plasma-login-greeter /usr/bin/plasma-login-wallpaper \
+        /usr/bin/plasmashell /usr/bin/kwin_wayland /usr/bin/kded6 /usr/bin/sddm-greeter-qt6; do
+        [[ -x $program ]] || continue
+        status=0
+        output=$(LC_ALL=C ldd -r "$program" 2>&1) || status=$?
+        printf '\n%s\n%s\n' "$program" "$output" >> "$report"
+        if (( status != 0 )) || grep -Eq 'undefined symbol:|=> not found' <<< "$output"; then
+            printf 'KDE 动态库检查失败 %s，详情 %s\n' "$program" "$report" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+repair_kde_libraries() {
+    local package
+    local -a packages=()
+    # Upgrade the installed framework families together after a linkage failure.
+    # RPM dependencies alone may accept an older library lacking a new symbol.
+    while IFS= read -r package; do
+        case $package in
+            kf6-*|qt6-*|plasma-*|kwin|kwin-*|sddm|sddm-*) packages+=("$package") ;;
+        esac
+    done < <(rpm -qa --qf '%{NAME}.%{ARCH}\n')
+    (( ${#packages[@]} > 0 )) || return 1
+    controlled_dnf upgrade -y "${packages[@]}"
+    check_kde_linkage
+}
+
+ensure_kde_libraries() {
+    if check_kde_linkage; then return 0; fi
+    step '检测到 KDE 动态库不兼容，升级已安装的 KDE、Qt 组件'
+    run_component kde-library-repair repair_kde_libraries
+    if ! check_kde_linkage; then
+        die "KDE 动态库仍不兼容，请保留当前会话。检查 $backup_dir/kde-linkage.log 并完成依赖修复后再注销或重启。"
+    fi
+}
+
+# Detect a pre-existing broken login stack before changing desktop components.
+ensure_kde_libraries
+
 if [[ $mode != caelestia ]]; then
     install_terminal() {
     step 'Terminal setup'
@@ -488,6 +533,7 @@ ENV
     fi
     }
     run_component input-method install_input_method
+    ensure_kde_libraries
     packages=()
     [[ ${selected[git]:-0} == 1 ]] && packages+=(git)
     [[ ${selected[node]:-0} == 1 || ${selected[bun]:-0} == 1 ]] && packages+=(nodejs npm)
@@ -888,6 +934,7 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     run_component Caelestia install_caelestia
 fi
 
+ensure_kde_libraries
 [[ ! -d $backup_dir/caelestia-upstream ]] || printf 'Caelestia 桌面配置备份 %s\n' "$backup_dir/caelestia-upstream"
 control_summary
 cp -- "$FEDORA_CONTROL_STATE/results.tsv" "$backup_dir/install-results.tsv"

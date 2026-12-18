@@ -86,6 +86,54 @@ class ScriptAudit(unittest.TestCase):
             self.assertIn("$releasever", result.stdout)
             self.assertIn("$basearch", result.stdout)
 
+    def test_kde_repair_rechecks_after_upgrade_and_stops_after_skip(self):
+        source = (ROOT / "fedora-setup.sh").read_text(encoding="utf-8")
+        functions = source[source.index("repair_kde_libraries() {"):
+                           source.index("# Detect a pre-existing broken login stack")]
+        for skipped in (False, True):
+            with self.subTest(skipped=skipped):
+                script = """set -Eeuo pipefail
+broken=1
+backup_dir=/test-backup
+check_kde_linkage() { [[ $broken == 0 ]]; }
+step() { :; }
+die() { printf '%s\\n' "$*"; exit 1; }
+rpm() { printf '%s\\n' kf6-kcoreaddons.x86_64 qt6-qtbase.x86_64 plasma-workspace.x86_64 git.x86_64; }
+controlled_dnf() {
+    [[ $* == 'upgrade -y kf6-kcoreaddons.x86_64 qt6-qtbase.x86_64 plasma-workspace.x86_64' ]]
+    broken=0
+    printf 'repaired\\n'
+}
+"""
+                if skipped:
+                    script += 'run_component() { printf "skipped\\n"; }\n'
+                else:
+                    script += 'run_component() { shift; "$@"; }\n'
+                result = self.run_bash(script + functions + '\nensure_kde_libraries\nprintf "finished\\n"\n')
+                self.assertEqual(result.returncode, 1 if skipped else 0, result.stderr)
+                if skipped:
+                    self.assertNotIn("finished", result.stdout)
+                    self.assertIn("kde-linkage.log", result.stdout)
+                else:
+                    self.assertIn("repaired", result.stdout)
+                    self.assertIn("finished", result.stdout)
+
+    def test_kde_linkage_check_detects_missing_symbols(self):
+        source = (ROOT / "fedora-setup.sh").read_text(encoding="utf-8")
+        function = source[source.index("check_kde_linkage() {"):
+                          source.index("repair_kde_libraries() {")]
+        # Use Bash itself as an existing executable on both test platforms.
+        function = re.sub(r"for program in .*?; do", 'for program in "$BASH"; do',
+                          function, count=1, flags=re.S)
+        script = """set -Eeuo pipefail
+backup_dir=$(mktemp -d)
+trap 'rm -rf -- "$backup_dir"' EXIT
+ldd() { printf '%s\\n' 'undefined symbol: missing_kde_function'; }
+""" + function + '\ncheck_kde_linkage\n'
+        result = self.run_bash(script)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("kde-linkage.log", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

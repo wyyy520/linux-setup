@@ -32,11 +32,31 @@ curl -fL https://gh-proxy.org/https://raw.githubusercontent.com/wyyy520/linux-se
 curl -fL https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-terminal.sh -o terminal.sh && bash terminal.sh
 ```
 
-简化版的 `--cn` 配置 GitHub 下载加速。Fedora 软件包使用机器当前的 DNF 仓库。
+简化版的 `--cn` 启用 GitHub 下载加速。启动依赖使用机器当前的 DNF 仓库，后续受控下载会按当前网络模式选择 Fedora 官方入口或清华镜像。
 
 ## 软件菜单
 
 方向键移动，空格勾选或取消，回车开始安装，`q` 退出。可选软件初始均为空选。输入结束或中断时，菜单退出并恢复终端输入状态。
+
+## 安装时的快捷键
+
+下载时会显示 `[q] skip current download   [s] switch CN/direct and retry`，直接按键即可生效。
+
+| 按键 | 行为 |
+| --- | --- |
+| `q` | 停止当前下载，跳过当前组件，继续下一个组件 |
+| `s` | 在国内加速与官方直连之间切换，停止当前下载，再用新网络从头重试 |
+| `Ctrl+C` | 中断本次脚本 |
+
+网络模式会保留到本次安装结束。GitHub 切换 `gh-proxy.org` 与官方地址，Fedora 基础仓库和更新仓库切换清华与官方入口，npm、PyPI 和 Chrome 下载也有对应地址。Microsoft、Flathub、COPR、RPM Fusion、Bitbucket 等来源沿用原地址，这些站点的速度仍取决于当前网络。这里的国外模式使用官方直连。
+
+DNF 分为下载和安装事务两个阶段，`q`、`s` 在下载阶段生效。显示 `Applying downloaded RPM packages` 后会等待事务完成。启动脚本所需的 curl、Python、Git 核心等基础依赖先安装，之后启用快捷键。
+
+终端软件和插件逐项处理。KVM、输入法等带配套配置的组件以任务为单位跳过。跳过插件或 Starship 后，生成的 Zsh 配置会检查相应文件或命令是否存在。已完成的软件安装会保留。
+
+Caelestia 菜单继续使用原来的按键。进入实际下载阶段后，外层终端转发器接管 `q`、`s`，下载结束后交还给菜单。并行下载时 `q` 跳过当前登记的一项，`s` 会让正在下载的任务采用新网络重试。上游缺少被跳过的必要依赖时，后续步骤仍可能报错，可以在其错误菜单中选择 `Ignore` 继续。
+
+最后输出完成、跳过和失败的组件，并将记录保存到本次备份目录的 `install-results.tsv`。通过单文件命令运行时，脚本会自动下载同仓库的 `install-control.sh` 和 `install-control.py`，请将这两个辅助文件与脚本一起推送。
 
 ### 完整版默认安装
 
@@ -59,9 +79,9 @@ curl -fL https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-termi
 | Neovim | 编辑器和编译依赖，CodeOpsHQ/dotfiles 的 Neovim 配置及插件同步 |
 | Git | Fedora Git 软件包 |
 | Node.js | Node.js 和 npm |
-| Bun | npm 安装 Bun，同时安装 Node.js 和 npm 依赖 |
+| Bun | npm 下载官方平台二进制包后安装 Bun、bunx，同时安装 Node.js 和 npm 依赖 |
 | Python | Python 和 pip |
-| uv | 直连模式运行官方安装器，国内模式使用独立 Python 虚拟环境 |
+| uv | 直连模式下载官方发行包，国内模式下载 wheel 后离线安装到独立 Python 虚拟环境 |
 | Chrome | 稳定版 RPM |
 | Clash Verge Rev | 最新稳定版 x86_64 RPM，校验架构及发行提供的 SHA-256 |
 | VS Code | Microsoft RPM 仓库及编辑器 |
@@ -74,7 +94,7 @@ curl -fL https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-termi
 
 ## 下载源与网络模式
 
-两个脚本默认自动检测 GitHub 网络，依次访问 Raw 子脚本地址和 GitHub 页面，每个地址最多等待 12 秒。任一地址失败时，后续 GitHub 公开资源自动使用第三方 `gh-proxy.org`。可用 `FEDORA_GITHUB_PROXY` 指定 HTTPS 加速站。`--cn` 直接启用 GitHub 代理，同时为完整版配置国内软件源。自动切换 GitHub 代理仅调整本次安装及子进程的 GitHub 下载。
+两个脚本默认自动检测 GitHub 网络，依次访问 Raw 子脚本地址和 GitHub 页面，每个地址最多等待 12 秒。任一地址失败时，后续 GitHub 公开资源自动使用第三方 `gh-proxy.org`，并将本次交互下载的初始模式设为国内模式。可用 `FEDORA_GITHUB_PROXY` 指定 HTTPS 加速站。`--cn` 直接启用国内下载模式，同时为完整版保存国内软件源配置。交互下载中的网络切换通过单次命令参数和环境变量生效。
 
 ```bash
 FEDORA_GITHUB_PROXY=https://gh-proxy.org bash setup.sh --cn
@@ -86,7 +106,7 @@ curl 缺失时，先通过现有仓库安装 curl 和 CA 证书，然后检查�
 
 DNF 仓库调整和 Cargo 镜像文件保存在系统或用户配置中。安装进程设置的 Git URL 重写、npm/Python 环境变量及临时 curl/wget 包装器作用于本次运行及其子进程。后续默认模式运行时，系统已有或此前保存的仓库配置仍会生效。
 
-Caelestia 入口先尝试原始地址。自动检测已启用代理或指定 `--cn` 时，原始地址下载失败后改用代理。后续源码克隆、子模块和安装资源沿用本次运行的 GitHub 网络设置。Bitbucket、RPM Fusion 和 COPR 等站点仍需要能够访问。
+Caelestia 入口、源码克隆、子模块和安装资源沿用当前运行的网络模式，按 `s` 后的当前任务会使用新模式重试。Bitbucket、RPM Fusion 和 COPR 等站点仍需要能够访问。
 
 Caelestia 内部使用绝对路径调用 curl，本脚本会在其下载函数和 Darkly 版本查询处显式加入 GitHub URL 转换，覆盖安装器二进制、公开 Release API、字体及通过公共下载函数获取的资源。校验摘要流程继续执行。带 Authorization 或用户认证参数的请求使用原始地址，避免将认证信息发给加速站。GitHub 加速服务的实际速度取决于该服务和当前网络，自动检测只判断请求是否成功。
 
@@ -153,6 +173,7 @@ bash terminal.sh --cn
 | 美化前配置快照 | 完整版备份目录下的 `before-caelestia/` |
 | Caelestia 桌面配置备份 | 完整版备份目录下的 `caelestia-upstream/年月日_时分秒/` |
 | Caelestia 源码版本 | 完整版备份目录下的 `caelestia-revision.txt` |
+| 安装结果与跳过记录 | 本次备份目录下的 `install-results.tsv` |
 
 设置 `XDG_STATE_HOME` 时，备份根目录跟随该变量。终端备份的 `files/` 下按原绝对路径保存配置，`manifest.tsv` 每行记录原路径和备份路径。恢复前先检查索引和备份内容，再将需要的文件复制回原位置。
 
@@ -168,3 +189,11 @@ bash terminal.sh --cn
 ## 验证范围
 
 本次审计通过 66 项语法与隔离逻辑检查，覆盖两个脚本的语法、直连及代理 URL、重复代理前缀、菜单勾选与退出、可选软件依赖、备份与恢复、仓库配置替换，以及本地 Caelestia 源码的兼容调整、调整后的 Bash 语法、编辑器备份和源码结构变化时停止。Fedora 安装、KDE 会话、输入法部署、KVM、Steam 和 Caelestia 的完整实机安装仍待验证。本地 ZIP 对应的远端提交版本尚未确认，运行时会检查实际下载的相关源码结构。
+
+下载控制另有隔离回归测试，覆盖网络 URL 与镜像切换、子模块的 Git 配置、跳过后的进程清理、重试、保留已有目录、JSON 输出以及组件失败后继续执行。运行以下命令验证。
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Windows 开发环境会跳过 Linux PTY 实际按键测试。Fedora 中的真实终端按键、sudo 下载取消和 Caelestia 转发器仍需要实机验证。

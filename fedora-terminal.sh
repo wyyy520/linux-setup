@@ -22,7 +22,7 @@ plugin_home=$data_home/fedora-terminal/plugins
 proxy=direct
 export PATH="$HOME/.local/bin:$PATH"
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+trap 'if declare -F control_cleanup >/dev/null; then control_cleanup; fi; rm -rf -- "$work"' EXIT
 trap 'printf "Setup stopped at line %s. You can rerun this script.\n" "$LINENO" >&2' ERR
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/fedora-terminal
 mkdir -p "$state_dir"
@@ -42,6 +42,11 @@ github_url() {
 }
 
 download() {
+    if declare -F controlled_download >/dev/null; then
+        controlled_download curl --fail --location --retry 3 --connect-timeout 20 \
+            --output "$2" "$1"
+        return $?
+    fi
     /usr/bin/curl --fail --location --retry 3 --connect-timeout 20 \
         --output "$2" "$(github_url "$1")"
 }
@@ -62,7 +67,7 @@ replace_config() {
 
 printf '\nInstalling terminal packages...\n'
 sudo dnf install -y --setopt=install_weak_deps=False \
-    kitty zsh fzf git-core curl ca-certificates util-linux util-linux-user tar jetbrains-mono-fonts
+    git-core curl ca-certificates python3 util-linux util-linux-user tar
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
 
 if (( ! cn_mode )); then
@@ -86,8 +91,30 @@ if (( cn_mode )); then
     printf 'GitHub download proxy %s\n' "$proxy"
 fi
 
-for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
-    zsh-users/zsh-syntax-highlighting Aloxaf/fzf-tab jeffreytse/zsh-vi-mode; do
+if [[ -z ${FEDORA_INSTALL_CONTROL:-} ]]; then
+    control_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    if [[ ! -f $control_dir/install-control.sh || ! -f $control_dir/install-control.py ]]; then
+        control_dir="$work/controls"
+        mkdir -p "$control_dir"
+        for control_file in install-control.sh install-control.py; do
+            download "https://raw.githubusercontent.com/wyyy520/linux-setup/main/$control_file" "$control_dir/$control_file"
+        done
+    fi
+    export FEDORA_INSTALL_CONTROL="$control_dir/install-control.sh"
+fi
+bash -n "$FEDORA_INSTALL_CONTROL"
+source "$FEDORA_INSTALL_CONTROL"
+initial_network=direct
+(( ! cn_mode )) || initial_network=cn
+control_initialize "$initial_network"
+
+install_terminal_package() { sudo dnf install -y --setopt=install_weak_deps=False "$1"; }
+for package in kitty zsh fzf jetbrains-mono-fonts; do
+    run_component "$package" install_terminal_package "$package"
+done
+
+install_plugin() {
+    local repository=$1 name entry
     name=${repository##*/}
     case $name in
         zsh-completions) entry=src ;;
@@ -96,17 +123,22 @@ for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
         *) entry=$name.zsh ;;
     esac
     # Existing complete checkouts can be reused on slow connections.
-    [[ -e $plugin_home/$name/$entry ]] && continue
+    [[ -e $plugin_home/$name/$entry ]] && return 0
     git -c credential.helper= -c core.askPass= clone --depth 1 \
-        "$(github_url "https://github.com/$repository.git")" "$work/$name"
+        "https://github.com/$repository.git" "$work/$name"
     [[ -e $work/$name/$entry ]]
     if [[ -e $plugin_home/$name || -L $plugin_home/$name ]]; then
         mkdir -p "$backup_dir/plugins"
         mv -- "$plugin_home/$name" "$backup_dir/plugins/$name"
     fi
     mv -- "$work/$name" "$plugin_home/$name"
+}
+for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
+    zsh-users/zsh-syntax-highlighting Aloxaf/fzf-tab jeffreytse/zsh-vi-mode; do
+    run_component "${repository##*/}" install_plugin "$repository"
 done
 
+install_starship() {
 if ! command -v starship >/dev/null 2>&1; then
     case $(uname -m) in
         x86_64) target=x86_64-unknown-linux-musl ;;
@@ -117,7 +149,12 @@ if ! command -v starship >/dev/null 2>&1; then
     tar -xzf "$work/starship.tar.gz" -C "$work" starship
     install -m 755 "$work/starship" "$HOME/.local/bin/starship"
 fi
-starship preset tokyo-night -o "$work/starship.toml"
+if command -v starship >/dev/null; then
+    starship preset tokyo-night -o "$work/starship.toml"
+fi
+
+}
+run_component Starship install_starship
 
 cat > "$work/kitty.conf" <<'KITTY'
 font_family JetBrains Mono
@@ -169,8 +206,9 @@ compinit -d "$cache/zcompdump"
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
 zstyle ':completion:*' menu no
 zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+bindkey -v
 ZVM_INIT_MODE=sourcing
-source "$plugins/zsh-vi-mode/zsh-vi-mode.plugin.zsh"
+[[ -r "$plugins/zsh-vi-mode/zsh-vi-mode.plugin.zsh" ]] && source "$plugins/zsh-vi-mode/zsh-vi-mode.plugin.zsh"
 # Use the integration supplied by the installed fzf version.
 if fzf --zsh >/dev/null 2>&1; then
     source <(fzf --zsh)
@@ -179,25 +217,31 @@ elif [[ -r /usr/share/fzf/shell/key-bindings.zsh ]]; then
 elif [[ -r /usr/share/fzf/key-bindings.zsh ]]; then
     source /usr/share/fzf/key-bindings.zsh
 fi
-source "$plugins/fzf-tab/fzf-tab.plugin.zsh"
-source "$plugins/zsh-autosuggestions/zsh-autosuggestions.zsh"
+[[ -r "$plugins/fzf-tab/fzf-tab.plugin.zsh" ]] && source "$plugins/fzf-tab/fzf-tab.plugin.zsh"
+[[ -r "$plugins/zsh-autosuggestions/zsh-autosuggestions.zsh" ]] && source "$plugins/zsh-autosuggestions/zsh-autosuggestions.zsh"
 ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
 bindkey -M viins '^[[A' up-line-or-search
 bindkey -M viins '^[[B' down-line-or-search
 alias ls='ls --color=auto'
 alias ll='ls -lah'
-eval "$(starship init zsh)"
-source "$plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+if command -v starship >/dev/null; then
+    eval "$(starship init zsh)"
+fi
+[[ -r "$plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ]] && source "$plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
 ZSH
 
-zsh -n "$work/zshrc"
-replace_config "$work/starship.toml" "$config_home/starship.toml"
+if command -v zsh >/dev/null; then zsh -n "$work/zshrc"; fi
+if [[ -f $work/starship.toml ]]; then
+    replace_config "$work/starship.toml" "$config_home/starship.toml"
+fi
 replace_config "$work/kitty.conf" "$config_home/kitty/kitty.conf"
 # Respect a ZDOTDIR already exported by the user's environment.
 replace_config "$work/zshrc" "${ZDOTDIR:-$HOME}/.zshrc"
 current_shell=$(getent passwd "$(id -un)" | cut -d: -f7)
-if [[ $current_shell != /usr/bin/zsh ]]; then
+if [[ $current_shell != /usr/bin/zsh ]] && command -v zsh >/dev/null; then
     sudo chsh -s /usr/bin/zsh "$(id -un)"
 fi
 printf '\nDone. Open Kitty. Log out and back in to apply the default shell everywhere.\n'
 printf 'Configuration backups %s\n' "$backup_dir"
+control_summary
+cp -- "$FEDORA_CONTROL_STATE/results.tsv" "$backup_dir/install-results.tsv"

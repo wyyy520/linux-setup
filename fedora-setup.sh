@@ -139,6 +139,7 @@ cleanup() {
         printf '恢复终端配置失败，请从 %s/before-caelestia 手动恢复。\n' "$backup_dir" >&2
         status=1
     fi
+    if declare -F control_cleanup >/dev/null; then control_cleanup; fi
     rm -rf -- "$work_dir"
     exit "$status"
 }
@@ -156,6 +157,12 @@ github_url() {
 }
 
 download() {
+    if declare -F controlled_download >/dev/null; then
+        controlled_download curl --fail --location --show-error --retry 3 \
+            --connect-timeout 20 --speed-limit 100 --speed-time 120 \
+            --proto '=https' --proto-redir '=https' --output "$2" "$1"
+        return $?
+    fi
     /usr/bin/curl --fail --location --show-error --retry 3 --connect-timeout 20 \
         --speed-limit 100 --speed-time 120 --proto '=https' --proto-redir '=https' \
         --output "$2" "$(github_url "$1")"
@@ -357,9 +364,30 @@ if (( github_proxy_mode )); then
     configure_download_mirrors
 fi
 
+# Download the shared controls once. Child installers reuse these exact files.
+setup_script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+control_dir=$setup_script_dir
+if [[ ! -f $control_dir/install-control.sh || ! -f $control_dir/install-control.py ]]; then
+    control_dir="$work_dir/controls"
+    mkdir -p "$control_dir"
+    for control_file in install-control.sh install-control.py; do
+        download "https://raw.githubusercontent.com/wyyy520/linux-setup/main/$control_file" "$control_dir/$control_file"
+    done
+fi
+export FEDORA_INSTALL_CONTROL="$control_dir/install-control.sh"
+bash -n "$FEDORA_INSTALL_CONTROL"
+python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$control_dir/install-control.py"
+source "$FEDORA_INSTALL_CONTROL"
+initial_network=direct
+(( ! github_proxy_mode )) || initial_network=cn
+control_initialize "$initial_network"
+mkdir -p "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+
 if [[ $mode != caelestia ]]; then
+    install_terminal() {
     step 'Terminal setup'
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    script_dir=$setup_script_dir
     if [[ -f $script_dir/fedora-terminal.sh ]]; then
         terminal_script=$script_dir/fedora-terminal.sh
     else
@@ -371,6 +399,9 @@ if [[ $mode != caelestia ]]; then
     (( ! github_proxy_mode )) || terminal_arguments+=(--cn)
     FEDORA_TERMINAL_BACKUP_DIR="$backup_dir/terminal" bash "$terminal_script" "${terminal_arguments[@]}"
     export PATH="$HOME/.local/bin:$PATH"
+    }
+    run_component terminal install_terminal
+    install_input_method() {
     step '安装常用终端工具和中文输入法'
     sudo dnf install -y btop ripgrep fd-find fastfetch \
         fcitx5 fcitx5-rime fcitx5-configtool fcitx5-gtk fcitx5-qt librime-lua
@@ -433,6 +464,8 @@ XMODIFIERS=@im=fcitx
 ENV
         put_file "$work_dir/fcitx5-env.conf" .config/environment.d/fcitx5.conf
     fi
+    }
+    run_component input-method install_input_method
     packages=()
     [[ ${selected[git]:-0} == 1 ]] && packages+=(git)
     [[ ${selected[node]:-0} == 1 || ${selected[bun]:-0} == 1 ]] && packages+=(nodejs npm)
@@ -441,8 +474,11 @@ ENV
     [[ ${selected[nvim]:-0} == 1 ]] && packages+=(neovim gcc gcc-c++ make cmake)
     [[ ${selected[uv]:-0} == 1 && $cn_mode == 1 ]] && packages+=(python3-pip)
     [[ ${selected[clash]:-0} == 1 ]] && packages+=(xdg-user-dirs)
-    if (( ${#packages[@]} )); then sudo dnf install -y "${packages[@]}"; fi
-    if [[ ${selected[kvm]:-0} == 1 ]]; then
+    install_rpm_package() { sudo dnf install -y "$1"; }
+    for package in "${packages[@]}"; do
+        run_component "$package" install_rpm_package "$package"
+    done
+    install_kvm() {
         step '安装 KVM 和虚拟机管理器'
         sudo dnf install -y qemu-kvm libvirt virt-install virt-manager
         if systemctl list-unit-files virtqemud.socket --no-legend | grep -q '^virtqemud.socket'; then
@@ -451,20 +487,36 @@ ENV
             sudo systemctl enable --now libvirtd
         fi
         sudo usermod -aG libvirt "$(id -un)"
+    }
+    if [[ ${selected[kvm]:-0} == 1 ]]; then
+        run_component kvm install_kvm
     fi
-    if [[ ${selected[steam]:-0} == 1 ]]; then
+    install_steam() {
         step '通过 Flathub 安装 Steam'
         sudo dnf install -y flatpak
         flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-        flatpak install --user -y flathub com.valvesoftware.Steam
+        controlled_download flatpak install --user -y --no-deploy flathub com.valvesoftware.Steam
+        flatpak install --user -y --no-pull flathub com.valvesoftware.Steam
+    }
+    if [[ ${selected[steam]:-0} == 1 ]]; then
+        run_component steam install_steam
     fi
+    install_bun() {
+        controlled_download npm pack @oven/bun-linux-x64 --pack-destination "$work_dir"
+        mkdir -p "$work_dir/bun"
+        tar -xzf "$work_dir"/oven-bun-linux-x64-*.tgz -C "$work_dir/bun" package/bin/bun
+        install -m 755 "$work_dir/bun/package/bin/bun" "$HOME/.local/bin/bun"
+        ln -sfn bun "$HOME/.local/bin/bunx"
+    }
     if [[ ${selected[bun]:-0} == 1 ]]; then
-        npm install --global --prefix "$HOME/.local" bun
+        run_component bun install_bun
     fi
-    if [[ ${selected[uv]:-0} == 1 ]]; then
+    install_uv() {
         if (( cn_mode )); then
             python3 -m venv "$data_dir/uv"
-            "$data_dir/uv/bin/python" -m pip install --upgrade uv
+            mkdir -p "$work_dir/uv-wheels"
+            controlled_download pip download --dest "$work_dir/uv-wheels" uv
+            "$data_dir/uv/bin/python" -m pip install --no-index --find-links "$work_dir/uv-wheels" --upgrade uv
             for tool in uv uvx; do
                 if [[ -e $HOME/.local/bin/$tool && ! -L $HOME/.local/bin/$tool ]]; then
                     backup_file ".local/bin/$tool"
@@ -472,11 +524,16 @@ ENV
                 ln -sfn "$data_dir/uv/bin/$tool" "$HOME/.local/bin/$tool"
             done
         else
-            download https://astral.sh/uv/install.sh "$work_dir/uv-install.sh"
-            UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$work_dir/uv-install.sh"
+            download https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz "$work_dir/uv.tar.gz"
+            tar -xzf "$work_dir/uv.tar.gz" -C "$work_dir"
+            install -m 755 "$work_dir/uv-x86_64-unknown-linux-gnu/uv" "$HOME/.local/bin/uv"
+            install -m 755 "$work_dir/uv-x86_64-unknown-linux-gnu/uvx" "$HOME/.local/bin/uvx"
         fi
+    }
+    if [[ ${selected[uv]:-0} == 1 ]]; then
+        run_component uv install_uv
     fi
-    if [[ ${selected[vscode]:-0} == 1 ]]; then
+    install_vscode() {
     step '配置 VS Code 官方 RPM 源'
     download https://packages.microsoft.com/keys/microsoft.asc "$work_dir/microsoft.asc"
     sudo rpm --import "$work_dir/microsoft.asc"
@@ -496,9 +553,11 @@ REPO
     sudo install -m 644 "$work_dir/vscode.repo" /etc/yum.repos.d/vscode.repo
     sudo dnf install --refresh -y code
 
+    }
+    if [[ ${selected[vscode]:-0} == 1 ]]; then
+        run_component vscode install_vscode
     fi
-
-    if [[ ${selected[chrome]:-0} == 1 ]]; then
+    install_chrome() {
     step '安装 Google Chrome 稳定版'
     chrome_host=dl.google.com
     if (( cn_mode )); then chrome_host=dl.google.cn; fi
@@ -511,9 +570,11 @@ REPO
     fi
     sudo dnf install -y "$work_dir/google-chrome-stable.rpm"
 
+    }
+    if [[ ${selected[chrome]:-0} == 1 ]]; then
+        run_component chrome install_chrome
     fi
-
-    if [[ ${selected[clash]:-0} == 1 ]]; then
+    install_clash() {
     step '查询 Clash Verge Rev 最新稳定版 x86_64 RPM'
     download https://api.github.com/repos/clash-verge-rev/clash-verge-rev/releases/latest "$work_dir/clash-release.json"
     python3 - "$work_dir/clash-release.json" > "$work_dir/clash-asset.txt" <<'PY'
@@ -561,8 +622,11 @@ PY
     sudo dnf install -y "$clash_rpm"
     printf '已保留安装包 %s\n' "$clash_rpm"
 
+    }
+    if [[ ${selected[clash]:-0} == 1 ]]; then
+        run_component clash install_clash
     fi
-    if [[ ${selected[nvim]:-0} == 1 ]]; then
+    install_nvim() {
         if [[ -d "$dotfiles_dir/.git" ]]; then
             git -C "$dotfiles_dir" pull --ff-only
         else
@@ -576,12 +640,15 @@ PY
             mv -- "$HOME/.config/nvim" "$backup_dir/nvim"
         fi
         cp -a "$dotfiles_dir/.config/nvim" "$HOME/.config/nvim"
-        timeout 900 nvim --headless '+Lazy! sync' +qa
+        controlled_download nvim --headless '+Lazy! sync' +qa
+    }
+    if [[ ${selected[nvim]:-0} == 1 ]]; then
+        run_component nvim install_nvim
     fi
     printf 'done\n' > "$state_dir/terminal-stage"
 fi
 
-if [[ ${selected[caelestia]:-0} == 1 ]]; then
+install_caelestia() {
     step '准备 Caelestia KDE 集成安装器'
     export PATH="$HOME/.local/bin:$PATH"
     if ! rpm -q jetbrains-mono-fonts >/dev/null 2>&1; then
@@ -590,15 +657,7 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     printf '菜单默认使用 Zsh，关闭 Fish 和整机更新。VS Code 选项仅配置已安装的编辑器。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
     caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
-    # Probe the original URL first, then use the selected GitHub proxy if needed.
-    if /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 \
-        --output "$work_dir/caelestia-install.sh" "$caelestia_url"; then
-        step 'Direct download succeeded'
-    else
-        (( github_proxy_mode )) || die 'Caelestia 原始地址下载失败，请重新运行以检测网络。'
-        step 'Direct download failed; retrying through GitHub proxy'
-        download "$caelestia_url" "$work_dir/caelestia-install.sh"
-    fi
+    download "$caelestia_url" "$work_dir/caelestia-install.sh"
     sh -n "$work_dir/caelestia-install.sh"
     # Keep the adapted checkout at a stable location for installed launchers.
     # Each run gets its own checkout, so upstream updates cannot overwrite patches.
@@ -649,12 +708,20 @@ font_block = packages[font_start:font_end]
 if 'JetBrainsMono.zip' not in font_block or 'elif ! unzip' not in font_block:
     raise SystemExit("Caelestia JetBrains font installer needs review.")
 packages = packages[:font_start] + packages[font_end:]
+for font, status in (("Material Symbols", "_ms_status"), ("Cascadia Code", "_cc_status")):
+    condition = 'if [[ "$' + status + '" -ne 0 ]]; then'
+    packages = replace_once(packages, condition,
+        'if [[ "$' + status + '" -eq 125 ]]; then\n    info "Skipped ' + font + ' download."\nel' + condition)
 changes[packages_path] = packages
 
 download_path = root / "scripts/lib/download.sh"
 download_source = download_path.read_text(encoding="utf-8")
 download_source = replace_once(download_source, 'fetch_asset() {', '''# Route public GitHub downloads explicitly while retaining system curl and digest checks.
 personal_curl() {
+    if declare -F controlled_download >/dev/null; then
+        controlled_download curl "$@"
+        return $?
+    fi
     local curl argument authenticated=0
     local -a arguments=()
     curl="$(system_tool curl)"
@@ -684,6 +751,30 @@ download_source = replace_once(download_source,
     'release_json="$("$curl" -fsSL "${auth[@]}" "$api" 2>/dev/null || true)"',
     'release_json="$(personal_curl -fsSL "${auth[@]}" "$api" 2>/dev/null || true)"')
 changes[download_path] = download_source
+control_header = '''
+if [[ -n ${FEDORA_CONTROL_STATE:-} && -f "$FEDORA_CONTROL_STATE/network" ]]; then
+    export FEDORA_INSTALL_CONTROL="$BUNDLE_DIR/scripts/lib/install-control.sh"
+    source "$FEDORA_INSTALL_CONTROL"
+    control_initialize
+fi
+'''
+changes[download_path] = replace_once(changes[download_path],
+    'CAELESTIA_DOWNLOAD_SOURCED=1', 'CAELESTIA_DOWNLOAD_SOURCED=1\n' + control_header)
+privileges_path = root / "scripts/lib/privileges.sh"
+privileges = privileges_path.read_text(encoding="utf-8")
+privileges = replace_once(privileges, 'CAELESTIA_PRIVILEGES_SOURCED=1',
+                          'CAELESTIA_PRIVILEGES_SOURCED=1\n' + control_header)
+privileges_start = privileges.index('caelestia_sudo() {')
+privileges_end = privileges.index('caelestia_sudo_quiet() {', privileges_start)
+privileges_body = replace_once(privileges[privileges_start:privileges_end], '    caelestia_sudo_run "$method" "$@"\n}', '''    if declare -F controlled_dnf_group >/dev/null && [[ ${1:-} == dnf && ${2:-} == install ]]; then
+        shift
+        controlled_dnf_group "$@"
+        return $?
+    fi
+    caelestia_sudo_run "$method" "$@"
+}''')
+privileges = privileges[:privileges_start] + privileges_body + privileges[privileges_end:]
+changes[privileges_path] = privileges
 changes[packages_path] = replace_once(changes[packages_path],
     'release_json="$("$curl" -fsSL "https://api.github.com/repos/Bali10050/Darkly/releases/tags/v${DARKLY_VERSION}" 2>/dev/null || true)"',
     'release_json="$(personal_curl -fsSL "https://api.github.com/repos/Bali10050/Darkly/releases/tags/v${DARKLY_VERSION}" 2>/dev/null || true)"')
@@ -740,7 +831,9 @@ changes[menu_path] = json.dumps(menu, ensure_ascii=False, indent=2) + "\n"
 for path, content in changes.items():
     path.write_text(content, encoding="utf-8")
 CAELESTIA_PY
-    for adapted_script in installer/distro/fedora/packages.sh scripts/lib/download.sh scripts/03-deploy-configs.sh scripts/11-optional-apps.sh; do
+    cp -- "$FEDORA_INSTALL_CONTROL" "$caelestia_dir/scripts/lib/install-control.sh"
+    cp -- "$FEDORA_CONTROL_PY" "$caelestia_dir/scripts/lib/install-control.py"
+    for adapted_script in installer/distro/fedora/packages.sh scripts/lib/download.sh scripts/lib/privileges.sh scripts/03-deploy-configs.sh scripts/11-optional-apps.sh; do
         bash -n "$caelestia_dir/$adapted_script"
     done
     printf 'Caelestia 源码和后续维护目录 %s\n' "$caelestia_dir"
@@ -756,19 +849,24 @@ CAELESTIA_PY
     caelestia_login_shell=$(getent passwd "$(id -un)" | cut -d: -f7)
     caelestia_input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod || true)
     caelestia_restore_pending=1
+    trap restore_caelestia_configs EXIT
     # 安装器需要当前桌面用户、会话环境和 TTY。
     if BACKUP_DIR="$backup_dir/caelestia-upstream/$(date +%Y%m%d_%H%M%S)" \
-        sh "$caelestia_dir/install.sh"; then
+        python3 "$FEDORA_CONTROL_PY" relay sh "$caelestia_dir/install.sh"; then
         restore_caelestia_configs
     else
         installer_status=$?
         restore_caelestia_configs
         die "Caelestia 安装器退出码 $installer_status。终端和输入法入口配置已恢复。"
     fi
+}
+if [[ ${selected[caelestia]:-0} == 1 ]]; then
+    run_component Caelestia install_caelestia
 fi
 
 [[ ! -d $backup_dir/caelestia-upstream ]] || printf 'Caelestia 桌面配置备份 %s\n' "$backup_dir/caelestia-upstream"
-[[ -z ${caelestia_dir:-} ]] || printf 'Caelestia 安装及维护目录 %s\n' "$caelestia_dir"
+control_summary
+cp -- "$FEDORA_CONTROL_STATE/results.tsv" "$backup_dir/install-results.tsv"
 step '本次脚本执行完成'
 printf '个人配置备份 %s\n' "$backup_dir"
 [[ ! -d $backup_dir/terminal ]] || printf '终端配置备份 %s\n' "$backup_dir/terminal"

@@ -2,12 +2,15 @@
 # Lightweight Fedora terminal setup. Run as your desktop user.
 set -Eeuo pipefail
 
-if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    printf '%s\n' 'Usage: bash fedora-terminal.sh' \
-        'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Installs JetBrains Mono through DNF.' \
-        'FEDORA_GITHUB_PROXY defaults to https://gh-proxy.org. Set to direct for direct downloads.'
-    exit 0
-fi
+cn_mode=0
+case ${1:-} in
+    --cn) cn_mode=1; shift ;;
+    --help|-h)
+        printf '%s\n' 'Usage: bash fedora-terminal.sh [--cn]' \
+            'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Installs JetBrains Mono through DNF.' \
+            'Default downloads are direct. --cn enables GitHub acceleration via FEDORA_GITHUB_PROXY.'
+        exit 0 ;;
+esac
 [[ $# == 0 ]] || { printf 'Unknown argument\n' >&2; exit 1; }
 [[ -f /etc/fedora-release ]] || { printf 'Please run on Fedora.\n' >&2; exit 1; }
 [[ $EUID != 0 ]] || { printf 'Run as your desktop user, without sudo.\n' >&2; exit 1; }
@@ -16,11 +19,26 @@ fi
 config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 plugin_home=$data_home/fedora-terminal/plugins
-proxy=${FEDORA_GITHUB_PROXY-https://gh-proxy.org}
+proxy=direct
+if (( cn_mode )); then
+    proxy=${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}
+    proxy=${proxy%/}
+    [[ $proxy == https://* && $proxy != *[$'\r\n\t @?#']* ]] || {
+        printf 'FEDORA_GITHUB_PROXY must be an HTTPS proxy URL.\n' >&2; exit 1;
+    }
+fi
 export PATH="$HOME/.local/bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'printf "Setup stopped at line %s. You can rerun this script.\n" "$LINENO" >&2' ERR
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/fedora-terminal
+mkdir -p "$state_dir"
+command -v flock >/dev/null || sudo dnf install -y util-linux
+exec 7>"$state_dir/setup.lock"
+flock -n 7 || { printf 'Another terminal setup is running.\n' >&2; exit 1; }
+backup_dir=${FEDORA_TERMINAL_BACKUP_DIR:-$(mktemp -d "$state_dir/backup-$(date +%Y%m%d-%H%M%S)-XXXXXX")}
+mkdir -p "$backup_dir"
+printf 'Configuration backups %s\n' "$backup_dir"
 
 github_url() {
     if [[ -z $proxy || $proxy == direct ]]; then
@@ -31,7 +49,7 @@ github_url() {
 }
 
 download() {
-    curl --fail --location --retry 3 --connect-timeout 20 \
+    /usr/bin/curl --fail --location --retry 3 --connect-timeout 20 \
         --output "$2" "$(github_url "$1")"
 }
 
@@ -39,17 +57,19 @@ replace_config() {
     local source=$1 destination=$2 staged
     mkdir -p -- "$(dirname "$destination")"
     if [[ -e $destination || -L $destination ]]; then
-        cp -a -- "$destination" "$destination.backup.$(date +%Y%m%d-%H%M%S).$$"
+        mkdir -p -- "$backup_dir/files$(dirname "$destination")"
+        cp -a -- "$destination" "$backup_dir/files$destination"
+        printf '%s\t%s\n' "$destination" "$backup_dir/files$destination" >> "$backup_dir/manifest.tsv"
     fi
     staged=$(mktemp "${destination}.tmp.XXXXXX")
     cat -- "$source" > "$staged"
     chmod 644 "$staged"
-    mv -f -- "$staged" "$destination"
+    mv -fT -- "$staged" "$destination"
 }
 
 printf '\nInstalling terminal packages...\n'
 sudo dnf install -y --setopt=install_weak_deps=False \
-    kitty zsh fzf git-core curl ca-certificates util-linux-user tar jetbrains-mono-fonts
+    kitty zsh fzf git-core curl ca-certificates util-linux util-linux-user tar jetbrains-mono-fonts
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
 
 for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
@@ -66,8 +86,9 @@ for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
     git -c credential.helper= -c core.askPass= clone --depth 1 \
         "$(github_url "https://github.com/$repository.git")" "$work/$name"
     [[ -e $work/$name/$entry ]]
-    if [[ -e $plugin_home/$name ]]; then
-        mv -- "$plugin_home/$name" "$plugin_home/$name.backup.$(date +%s).$$"
+    if [[ -e $plugin_home/$name || -L $plugin_home/$name ]]; then
+        mkdir -p "$backup_dir/plugins"
+        mv -- "$plugin_home/$name" "$backup_dir/plugins/$name"
     fi
     mv -- "$work/$name" "$plugin_home/$name"
 done
@@ -165,4 +186,4 @@ if [[ $current_shell != /usr/bin/zsh ]]; then
     sudo chsh -s /usr/bin/zsh "$(id -un)"
 fi
 printf '\nDone. Open Kitty. Log out and back in to apply the default shell everywhere.\n'
-printf 'Existing configuration backups have a .backup timestamp suffix.\n'
+printf 'Configuration backups %s\n' "$backup_dir"

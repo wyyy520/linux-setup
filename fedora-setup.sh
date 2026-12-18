@@ -22,7 +22,7 @@ case "$argument" in
             '运行方式 bash fedora-setup.sh [--cn] [--skip-caelestia | --caelestia-only]' \
             '运行后通过菜单选择软件，再安装基础终端和选中的软件。' \
             '--cn              使用清华 Fedora/PyPI、npmmirror 和 GitHub 下载加速' \
-            'GitHub 加速默认使用第三方 gh-proxy.org，可用 FEDORA_GITHUB_PROXY 指定 HTTPS 地址。' \
+            '默认直连下载；--cn 使用第三方 gh-proxy.org，可用 FEDORA_GITHUB_PROXY 指定 HTTPS 地址。' \
             '--skip-caelestia  安装软件和终端配置' \
             '--caelestia-only  在完成终端配置后单独运行 KDE 美化阶段'
         exit 0 ;;
@@ -45,12 +45,18 @@ command -v sudo >/dev/null || die '需要已配置 sudo 权限的普通用户。
 declare -A selected=()
 if [[ $mode != caelestia ]]; then
     [[ -t 0 && -t 1 ]] || die '软件选择需要交互式终端。'
-    labels=('Neovim' 'Git' 'Node.js' 'Bun' 'Python' 'uv' 'Google Chrome' 'Clash Verge Rev' 'VS Code' 'TeXstudio' 'Caelestia KDE' 'KVM / virt-manager' 'Steam')
-    keys=(nvim git node bun python uv chrome clash vscode texstudio caelestia kvm steam)
+    labels=('Neovim' 'Git' 'Node.js' 'Bun' 'Python' 'uv' 'Google Chrome' 'Clash Verge Rev' 'VS Code' 'TeXstudio' 'KVM / virt-manager' 'Steam')
+    keys=(nvim git node bun python uv chrome clash vscode texstudio kvm steam)
+    if [[ $mode == all ]]; then
+        labels+=('Caelestia KDE')
+        keys+=(caelestia)
+    fi
     index=0
     original_stty=$(stty -g)
     trap 'stty "$original_stty"; printf "\033[?25h\n"' EXIT
     stty -echo -icanon min 1 time 0
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     printf '\033[?25l'
     while true; do
         printf '\033[H\033[2J选择软件：方向键移动，空格勾选或取消，回车确认，q 退出。\n'
@@ -61,7 +67,7 @@ if [[ $mode != caelestia ]]; then
             [[ ${selected[${keys[$i]}]:-0} == 1 ]] && mark=x
             printf '%s [%s] %s\n' "$cursor" "$mark" "${labels[$i]}"
         done
-        IFS= read -rsn1 key || break
+        IFS= read -rsn1 key || exit 1
         case "$key" in
             ' ') if [[ ${selected[${keys[$index]}]:-0} == 1 ]]; then selected[${keys[$index]}]=0; else selected[${keys[$index]}]=1; fi ;;
             '') break ;;
@@ -78,6 +84,7 @@ if [[ $mode != caelestia ]]; then
     stty "$original_stty"
     printf '\033[?25h\n'
     trap - EXIT
+    trap - INT TERM
     [[ $mode != terminal ]] || selected[caelestia]=0
 else
     selected[caelestia]=1
@@ -98,22 +105,60 @@ fi
 sudo -v
 
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fedora-personal-setup"
-dotfiles_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles"
 data_dir="$HOME/.local/share/fedora-personal-setup"
 dotfiles_dir="$data_dir/dotfiles"
 mkdir -p "$state_dir" "$data_dir"
+command -v flock >/dev/null || sudo dnf install -y util-linux
 exec 8>"$state_dir/setup.lock"
 flock -n 8 || die '另一个 Fedora 配置脚本正在运行。'
 
 backup_dir=$(mktemp -d "$state_dir/backup-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 work_dir=$(mktemp -d)
-trap 'rm -rf -- "$work_dir"' EXIT
+caelestia_restore_pending=0
+restore_caelestia_configs() {
+    (( caelestia_restore_pending )) || return 0
+    local destination staged
+    while IFS= read -r destination; do
+        mkdir -p "$(dirname "$destination")" || return 1
+        staged=$(mktemp "$destination.restore.XXXXXX") || return 1
+        cp -p -- "$backup_dir/before-caelestia/files$destination" "$staged" || return 1
+        mv -fT -- "$staged" "$destination" || return 1
+    done < "$backup_dir/before-caelestia/files.txt"
+    if [[ -n ${caelestia_input_method:-} ]]; then
+        kwriteconfig6 --file kwinrc --group Wayland --key InputMethod "$caelestia_input_method" || return 1
+    fi
+    if [[ -n ${caelestia_login_shell:-} && $(getent passwd "$(id -un)" | cut -d: -f7) != "$caelestia_login_shell" ]]; then
+        sudo chsh -s "$caelestia_login_shell" "$(id -un)" || return 1
+    fi
+    caelestia_restore_pending=0
+}
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if ! restore_caelestia_configs; then
+        printf '恢复终端配置失败，请从 %s/before-caelestia 手动恢复。\n' "$backup_dir" >&2
+        status=1
+    fi
+    rm -rf -- "$work_dir"
+    exit "$status"
+}
+trap cleanup EXIT
 trap 'printf "\n配置在第 %s 行停止。已完成的安装会保留，可修正报错后重试。\n备份目录 %s\n" "$LINENO" "$backup_dir" >&2' ERR
 
+github_url() {
+    if (( cn_mode )); then
+        case $1 in
+            https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*)
+                printf '%s/%s\n' "${FEDORA_GITHUB_PROXY%/}" "$1"; return ;;
+        esac
+    fi
+    printf '%s\n' "$1"
+}
+
 download() {
-    curl --fail --location --show-error --retry 3 --connect-timeout 20 \
+    /usr/bin/curl --fail --location --show-error --retry 3 --connect-timeout 20 \
         --speed-limit 100 --speed-time 120 --proto '=https' --proto-redir '=https' \
-        --output "$2" "$1"
+        --output "$2" "$(github_url "$1")"
 }
 
 # 按内容备份软链接指向的文件。写配置时使用原子替换，避免修改上游 Git 工作树。
@@ -145,12 +190,14 @@ put_file() {
 
 configure_fedora_mirror() {
     step '配置清华 Fedora 镜像并备份仓库设置'
-    local release=${VERSION_ID:-} repo section source_file
+    local release=${VERSION_ID:-} repo section source_file restore_repo
     [[ $release =~ ^[0-9]+$ ]] || die '清华源配置需要 Fedora 正式发行版的版本号。'
     command -v curl >/dev/null || die '需要 curl，请先安装 Fedora 的 curl 软件包。'
     # 确认镜像提供当前版本，避免给已归档的版本写入失效地址。
     curl --fail --silent --show-error --location --head --connect-timeout 15 --max-time 30 \
         "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/$release/Everything/x86_64/os/repodata/repomd.xml" >/dev/null
+    curl --fail --silent --show-error --location --head --connect-timeout 15 --max-time 30 \
+        "https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/$release/Everything/x86_64/repodata/repomd.xml" >/dev/null
     mkdir -p "$backup_dir/system"
     cat > "$work_dir/fedora-cn.repo" <<'REPO'
 [fedora]
@@ -163,41 +210,47 @@ baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/$releasever/Everythi
 metalink=
 mirrorlist=
 REPO
-    if (( release >= 44 )); then
-        repo=/etc/dnf/repos.override.d/90-fedora-personal-cn.repo
-        [[ ! -e $repo ]] || sudo cp -p -- "$repo" "$backup_dir/system/fedora-cn-override.repo"
-        sudo mkdir -p /etc/dnf/repos.override.d
-        sudo install -m 644 "$work_dir/fedora-cn.repo" "$repo"
-    else
-        # 较早的 DNF 版本直接修改原文件，保留签名检查及其他仓库节。
-        for section in fedora updates; do
-            if [[ $section == fedora ]]; then
-                repo=/etc/yum.repos.d/fedora.repo
-            else
-                repo=/etc/yum.repos.d/fedora-updates.repo
-            fi
-            [[ -f $repo ]] || die "找不到 Fedora 仓库文件 $repo。"
-            source_file="$work_dir/$(basename "$repo")"
-            sudo cp -p -- "$repo" "$backup_dir/system/$(basename "$repo")"
-            awk -v target="$section" '
-                FNR == NR {
-                    if ($0 == "[" target "]") { selected = 1; next }
-                    if ($0 ~ /^\[/) selected = 0
-                    if (selected && /^baseurl=/) replacement = $0
-                    next
-                }
-                /^\[/ {
-                    active = ($0 == "[" target "]")
-                    print
-                    if (active) { print replacement; found = 1 }
-                    next
-                }
-                active && /^[[:space:]]*#?[[:space:]]*(baseurl|metalink|mirrorlist)[[:space:]]*=/ { next }
-                { print }
-                END { if (!found || !replacement) exit 1 }
-            ' "$work_dir/fedora-cn.repo" "$repo" > "$source_file"
-            sudo install -m 644 "$source_file" "$repo"
-        done
+    # 修改实际仓库文件，保留签名检查及其他仓库节。
+    for section in fedora updates; do
+        if [[ $section == fedora ]]; then
+            repo=/etc/yum.repos.d/fedora.repo
+        else
+            repo=/etc/yum.repos.d/fedora-updates.repo
+        fi
+        [[ -f $repo ]] || die "找不到 Fedora 仓库文件 $repo。"
+        source_file="$work_dir/$(basename "$repo")"
+        sudo cp -p -- "$repo" "$backup_dir/system/$(basename "$repo")"
+        awk -v target="$section" '
+            FNR == NR {
+                if ($0 == "[" target "]") { selected = 1; next }
+                if ($0 ~ /^\[/) selected = 0
+                if (selected && /^baseurl=/) replacement = $0
+                next
+            }
+            /^\[/ {
+                active = ($0 == "[" target "]")
+                print
+                if (active) { print replacement; found = 1 }
+                next
+            }
+            active && /^[[:space:]]*#?[[:space:]]*(baseurl|metalink|mirrorlist)[[:space:]]*=/ { next }
+            { print }
+            END { if (!found || !replacement) exit 1 }
+        ' "$work_dir/fedora-cn.repo" "$repo" > "$source_file"
+    done
+    for repo in /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo; do
+        if ! sudo install -m 644 "$work_dir/$(basename "$repo")" "$repo"; then
+            for restore_repo in /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo; do
+                sudo cp -p -- "$backup_dir/system/$(basename "$restore_repo")" "$restore_repo"
+            done
+            die 'Failed to install repository configuration; restored original files.'
+        fi
+    done
+    # 迁移此脚本旧版本创建的覆盖文件，防止它继续覆盖基础仓库设置。
+    repo=/etc/dnf/repos.override.d/90-fedora-personal-cn.repo
+    if [[ -f $repo ]]; then
+        sudo cp -p -- "$repo" "$backup_dir/system/90-fedora-personal-cn.repo"
+        sudo rm -- "$repo"
     fi
 }
 
@@ -272,6 +325,10 @@ PY
     fi
 }
 
+# Bootstrap curl before probing mirrors. The initial transaction uses the existing repositories.
+if ! command -v curl >/dev/null || ! rpm -q ca-certificates >/dev/null 2>&1; then
+    sudo dnf install -y curl ca-certificates
+fi
 if (( cn_mode )); then
     configure_fedora_mirror
 fi
@@ -287,24 +344,23 @@ if [[ $mode != caelestia ]]; then
         terminal_script=$script_dir/fedora-terminal.sh
     else
         terminal_script=$work_dir/fedora-terminal.sh
-        download "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-terminal.sh" "$terminal_script"
+        download https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-terminal.sh "$terminal_script"
         bash -n "$terminal_script"
     fi
-    bash "$terminal_script"
+    terminal_arguments=()
+    (( ! cn_mode )) || terminal_arguments+=(--cn)
+    FEDORA_TERMINAL_BACKUP_DIR="$backup_dir/terminal" bash "$terminal_script" "${terminal_arguments[@]}"
     export PATH="$HOME/.local/bin:$PATH"
     step '安装常用终端工具和中文输入法'
     sudo dnf install -y btop ripgrep fd-find fastfetch \
         fcitx5 fcitx5-rime fcitx5-configtool fcitx5-gtk fcitx5-qt librime-lua
     step '下载并部署雾凇拼音'
     rime_repo=https://github.com/iDvel/rime-ice.git
-    if ! git -c credential.helper= clone --depth 1 "$rime_repo" "$work_dir/rime-ice"; then
-        rm -rf -- "$work_dir/rime-ice"
-        git -c credential.helper= clone --depth 1 \
-            "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/$rime_repo" "$work_dir/rime-ice"
-    fi
+    git -c credential.helper= clone --depth 1 "$rime_repo" "$work_dir/rime-ice"
     rime_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/rime"
     if [[ -d $rime_dir ]]; then
-        cp -a -- "$rime_dir" "$backup_dir/rime"
+        mkdir -p "$backup_dir/rime"
+        cp -a -- "$rime_dir/." "$backup_dir/rime/"
     fi
     mkdir -p "$rime_dir"
     (cd "$work_dir/rime-ice" && tar --exclude=.git -cf - .) | (cd "$rime_dir" && tar -xf -)
@@ -338,6 +394,8 @@ PROFILE
     put_file "$work_dir/fcitx5-profile" .config/fcitx5/profile
     if [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* && ${XDG_SESSION_TYPE:-} == wayland ]]; then
         backup_file .config/kwinrc
+        printf 'XMODIFIERS=@im=fcitx\n' > "$work_dir/fcitx5-env.conf"
+        put_file "$work_dir/fcitx5-env.conf" .config/environment.d/fcitx5.conf
         if [[ -f /usr/share/applications/fcitx5-wayland-launcher.desktop ]]; then
             fcitx_desktop=/usr/share/applications/fcitx5-wayland-launcher.desktop
         else
@@ -347,7 +405,7 @@ PROFILE
         kwriteconfig6 --file kwinrc --group Wayland --key InputMethod "$fcitx_desktop"
     elif [[ -f /usr/share/applications/org.fcitx.Fcitx5.desktop ]]; then
         mkdir -p "$HOME/.config/autostart" "$HOME/.config/environment.d"
-        cp -f /usr/share/applications/org.fcitx.Fcitx5.desktop "$HOME/.config/autostart/"
+        put_file /usr/share/applications/org.fcitx.Fcitx5.desktop .config/autostart/org.fcitx.Fcitx5.desktop
         cat > "$work_dir/fcitx5-env.conf" <<'ENV'
 GTK_IM_MODULE=fcitx
 QT_IM_MODULE=fcitx
@@ -367,7 +425,11 @@ ENV
     if [[ ${selected[kvm]:-0} == 1 ]]; then
         step '安装 KVM 和虚拟机管理器'
         sudo dnf install -y qemu-kvm libvirt virt-install virt-manager
-        sudo systemctl enable --now libvirtd
+        if systemctl list-unit-files virtqemud.socket --no-legend | grep -q '^virtqemud.socket'; then
+            sudo systemctl enable --now virtqemud.socket virtnetworkd.socket
+        else
+            sudo systemctl enable --now libvirtd
+        fi
         sudo usermod -aG libvirt "$(id -un)"
     fi
     if [[ ${selected[steam]:-0} == 1 ]]; then
@@ -491,8 +553,7 @@ PY
         [[ -d "$dotfiles_dir/.config/nvim" ]] || die 'Neovim configuration not found.'
         mkdir -p "$HOME/.config"
         if [[ -e "$HOME/.config/nvim" || -L "$HOME/.config/nvim" ]]; then
-            cp -a "$HOME/.config/nvim" "$backup_dir/nvim"
-            rm -rf -- "$HOME/.config/nvim"
+            mv -- "$HOME/.config/nvim" "$backup_dir/nvim"
         fi
         cp -a "$dotfiles_dir/.config/nvim" "$HOME/.config/nvim"
         timeout 900 nvim --headless '+Lazy! sync' +qa
@@ -505,21 +566,40 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     printf '菜单中 Shell / Default shell 请选择 zsh，Packages / Fish shell 可关闭。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
     caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
-    # Download the actual installer directly, bypassing CN wrappers.
+    # Probe the original URL even in CN mode. Proxy fallback requires --cn.
     if /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 \
         --output "$work_dir/caelestia-install.sh" "$caelestia_url"; then
         step 'Direct download succeeded'
     else
+        (( cn_mode )) || die 'Caelestia 原始地址下载失败，可使用 --cn 重试。'
         step 'Direct download failed; retrying through GitHub proxy'
-        download "${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}/$caelestia_url" "$work_dir/caelestia-install.sh"
+        download "$caelestia_url" "$work_dir/caelestia-install.sh"
     fi
     sh -n "$work_dir/caelestia-install.sh"
+    mkdir -p "$backup_dir/before-caelestia"
+    : > "$backup_dir/before-caelestia/files.txt"
+    for destination in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.config/kitty/kitty.conf" "$HOME/.config/starship.toml" "$HOME/.config/fcitx5/profile"; do
+        if [[ -f $destination ]]; then
+            mkdir -p "$backup_dir/before-caelestia/files$(dirname "$destination")"
+            cp -pL -- "$destination" "$backup_dir/before-caelestia/files$destination"
+            printf '%s\n' "$destination" >> "$backup_dir/before-caelestia/files.txt"
+        fi
+    done
+    caelestia_login_shell=$(getent passwd "$(id -un)" | cut -d: -f7)
+    caelestia_input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod || true)
+    caelestia_restore_pending=1
     # 安装器需要当前桌面用户、会话环境和 TTY。
-    sh "$work_dir/caelestia-install.sh"
-    # 在美化阶段结束后再应用一次，保证此时终端符合个人配置。
+    if sh "$work_dir/caelestia-install.sh"; then
+        restore_caelestia_configs
+    else
+        installer_status=$?
+        restore_caelestia_configs
+        die "Caelestia 安装器退出码 $installer_status。终端和输入法入口配置已恢复。"
+    fi
 fi
 
 step '本次脚本执行完成'
 printf '个人配置备份 %s\n' "$backup_dir"
-printf '原脚本配置备份位于 ~/.dotfiles-backup/\n'
+[[ ! -d $backup_dir/terminal ]] || printf '终端配置备份 %s\n' "$backup_dir/terminal"
+[[ ! -d $backup_dir/before-caelestia ]] || printf '美化前配置快照 %s\n' "$backup_dir/before-caelestia"
 printf '请注销并重新登录，然后打开 Kitty。\n'

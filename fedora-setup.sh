@@ -22,7 +22,7 @@ case "$argument" in
             '运行方式 bash fedora-setup.sh [--cn] [--skip-caelestia | --caelestia-only]' \
             '运行后通过菜单选择软件，再安装基础终端和选中的软件。' \
             '--cn              使用清华 Fedora/PyPI、npmmirror 和 GitHub 下载加速' \
-            '默认直连下载；--cn 使用第三方 gh-proxy.org，可用 FEDORA_GITHUB_PROXY 指定 HTTPS 地址。' \
+            '自动检测 GitHub 直连，失败时使用第三方 gh-proxy.org；--cn 同时配置国内软件源。' \
             '--skip-caelestia  安装软件和终端配置' \
             '--caelestia-only  在完成终端配置后单独运行 KDE 美化阶段'
         exit 0 ;;
@@ -146,7 +146,7 @@ trap cleanup EXIT
 trap 'printf "\n配置在第 %s 行停止。已完成的安装会保留，可修正报错后重试。\n备份目录 %s\n" "$LINENO" "$backup_dir" >&2' ERR
 
 github_url() {
-    if (( cn_mode )); then
+    if (( ${github_proxy_mode:-$cn_mode} )); then
         case $1 in
             https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*)
                 printf '%s/%s\n' "${FEDORA_GITHUB_PROXY%/}" "$1"; return ;;
@@ -255,17 +255,20 @@ REPO
 }
 
 configure_download_mirrors() {
-    step '配置安装过程中的 GitHub、npm、Python 和 Rust 下载源'
+    step '配置安装过程中的 GitHub 下载加速'
     local proxy=${FEDORA_GITHUB_PROXY:-https://gh-proxy.org} count tool
     proxy=${proxy%/}
     [[ $proxy == https://* && $proxy != *[$'\r\n\t @?#']* ]] \
         || die 'FEDORA_GITHUB_PROXY 应填写 HTTPS 加速站地址。'
     export FEDORA_GITHUB_PROXY="$proxy"
+    if (( cn_mode )); then
     export NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
     export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
     export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
     export RUSTUP_DIST_SERVER=https://rsproxy.cn
     export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+    fi
+    export FEDORA_SETUP_CN_MODE="$cn_mode"
 
     # Git 环境配置只对当前安装进程及其子进程生效。
     count=${GIT_CONFIG_COUNT:-0}
@@ -287,7 +290,9 @@ for argument in "$@"; do
         https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*)
             argument="$FEDORA_GITHUB_PROXY/$argument" ;;
         https://sh.rustup.rs|https://sh.rustup.rs/)
-            argument=https://rsproxy.cn/rustup-init.sh ;;
+            if [[ ${FEDORA_SETUP_CN_MODE:-0} == 1 ]]; then
+                argument=https://rsproxy.cn/rustup-init.sh
+            fi ;;
     esac
     arguments+=("$argument")
 done
@@ -300,6 +305,7 @@ WRAPPER
     export PATH="$work_dir/network-bin:$PATH"
     printf 'GitHub 公开资源使用第三方加速服务 %s\n' "$proxy"
 
+    (( cn_mode )) || return 0
     # Cargo 的依赖源配置保留已有用户配置。
     python3 - "$HOME/.cargo/config" "$HOME/.cargo/config.toml" "$work_dir/cargo-cn.toml" <<'PY'
 from pathlib import Path
@@ -329,11 +335,25 @@ PY
 if ! command -v curl >/dev/null || ! rpm -q ca-certificates >/dev/null 2>&1; then
     sudo dnf install -y curl ca-certificates
 fi
+github_proxy_mode=$cn_mode
+if (( ! github_proxy_mode )); then
+    step '检测 GitHub 直连'
+    for probe_url in \
+        https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-terminal.sh \
+        https://github.com/starship/starship; do
+        if ! /usr/bin/curl -fsSL --connect-timeout 5 --max-time 12 \
+            --output /dev/null "$probe_url"; then
+            github_proxy_mode=1
+            printf 'GitHub 直连失败，自动启用下载代理。\n'
+            break
+        fi
+    done
+fi
 if (( cn_mode )); then
     configure_fedora_mirror
 fi
 sudo dnf install -y curl ca-certificates git-core python3 util-linux
-if (( cn_mode )); then
+if (( github_proxy_mode )); then
     configure_download_mirrors
 fi
 
@@ -348,7 +368,7 @@ if [[ $mode != caelestia ]]; then
         bash -n "$terminal_script"
     fi
     terminal_arguments=()
-    (( ! cn_mode )) || terminal_arguments+=(--cn)
+    (( ! github_proxy_mode )) || terminal_arguments+=(--cn)
     FEDORA_TERMINAL_BACKUP_DIR="$backup_dir/terminal" bash "$terminal_script" "${terminal_arguments[@]}"
     export PATH="$HOME/.local/bin:$PATH"
     step '安装常用终端工具和中文输入法'
@@ -570,12 +590,12 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     printf '菜单默认使用 Zsh，关闭 Fish 和整机更新。VS Code 选项仅配置已安装的编辑器。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
     caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
-    # Probe the original URL even in CN mode. Proxy fallback requires --cn.
+    # Probe the original URL first, then use the selected GitHub proxy if needed.
     if /usr/bin/curl -fsSL --connect-timeout 10 --max-time 60 \
         --output "$work_dir/caelestia-install.sh" "$caelestia_url"; then
         step 'Direct download succeeded'
     else
-        (( cn_mode )) || die 'Caelestia 原始地址下载失败，可使用 --cn 重试。'
+        (( github_proxy_mode )) || die 'Caelestia 原始地址下载失败，请重新运行以检测网络。'
         step 'Direct download failed; retrying through GitHub proxy'
         download "$caelestia_url" "$work_dir/caelestia-install.sh"
     fi

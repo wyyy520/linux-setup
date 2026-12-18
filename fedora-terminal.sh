@@ -23,7 +23,7 @@ proxy=direct
 export PATH="$HOME/.local/bin:$PATH"
 work=$(mktemp -d)
 trap 'if declare -F control_cleanup >/dev/null; then control_cleanup; fi; rm -rf -- "$work"' EXIT
-trap 'printf "Setup stopped at line %s. You can rerun this script.\n" "$LINENO" >&2' ERR
+trap 'status=$?; printf "Setup stopped at line %s, exit status %s. You can rerun this script.\n" "$LINENO" "$status" >&2; exit "$status"' ERR
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/fedora-terminal
 mkdir -p "$state_dir"
 command -v flock >/dev/null || sudo dnf install -y util-linux
@@ -66,8 +66,27 @@ replace_config() {
 }
 
 printf '\nInstalling terminal packages...\n'
-sudo dnf install -y --setopt=install_weak_deps=False \
-    git-core curl ca-certificates python3 util-linux util-linux-user tar
+bootstrap_packages() {
+    local package repo path
+    local -a missing=() options=()
+    for package in "$@"; do
+        if ! rpm -q "$package" >/dev/null 2>&1; then missing+=("$package"); fi
+    done
+    if (( ${#missing[@]} == 0 )); then return 0; fi
+    if (( cn_mode )); then
+        for repo in fedora updates; do
+            if [[ $repo == fedora ]]; then
+                path='releases/$releasever/Everything/$basearch/os/'
+            else
+                path='updates/$releasever/Everything/$basearch/'
+            fi
+            options+=("--setopt=$repo.baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora/$path"
+                "--setopt=$repo.metalink=" "--setopt=$repo.mirrorlist=")
+        done
+    fi
+    sudo dnf "${options[@]}" install -y --setopt=install_weak_deps=False "${missing[@]}"
+}
+bootstrap_packages git-core curl ca-certificates python3 util-linux util-linux-user tar
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
 
 if (( ! cn_mode )); then
@@ -103,6 +122,7 @@ if [[ -z ${FEDORA_INSTALL_CONTROL:-} ]]; then
     export FEDORA_INSTALL_CONTROL="$control_dir/install-control.sh"
 fi
 bash -n "$FEDORA_INSTALL_CONTROL"
+python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$(dirname "$FEDORA_INSTALL_CONTROL")/install-control.py"
 source "$FEDORA_INSTALL_CONTROL"
 initial_network=direct
 (( ! cn_mode )) || initial_network=cn
@@ -210,7 +230,7 @@ bindkey -v
 ZVM_INIT_MODE=sourcing
 [[ -r "$plugins/zsh-vi-mode/zsh-vi-mode.plugin.zsh" ]] && source "$plugins/zsh-vi-mode/zsh-vi-mode.plugin.zsh"
 # Use the integration supplied by the installed fzf version.
-if fzf --zsh >/dev/null 2>&1; then
+if command -v fzf >/dev/null && fzf --zsh >/dev/null 2>&1; then
     source <(fzf --zsh)
 elif [[ -r /usr/share/fzf/shell/key-bindings.zsh ]]; then
     source /usr/share/fzf/shell/key-bindings.zsh

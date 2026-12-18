@@ -35,14 +35,39 @@ class NetworkArguments(unittest.TestCase):
     def test_direct_removes_previous_proxy_and_preserves_other_git_settings(self):
         command, environment = control.command_for("git", ["clone", "https://proxy.example/https://github.com/a/b", "/a path"], "direct")
         self.assertEqual(command[-2:], ["https://github.com/a/b", "/a path"])
-        self.assertEqual(environment["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(environment["GIT_CONFIG_COUNT"], "2")
         self.assertEqual(environment["GIT_CONFIG_KEY_0"], "safe.directory")
+        self.assertEqual(environment["GIT_CONFIG_KEY_1"], "url.https://github.com/.insteadOf")
+        self.assertEqual(environment["GIT_CONFIG_VALUE_1"], "https://proxy.example/https://github.com/")
 
     def test_cn_rewrites_once_and_covers_git_subprocesses(self):
         command, environment = control.command_for("git", ["clone", "--recurse-submodules", "https://github.com/a/b", "/target"], "cn")
-        self.assertEqual(command[-2], "https://proxy.example/https://github.com/a/b")
+        self.assertEqual(command[-2], "https://github.com/a/b")
         self.assertEqual(environment["GIT_CONFIG_COUNT"], "2")
         self.assertEqual(environment["GIT_CONFIG_VALUE_1"], "https://github.com/")
+
+    def test_reverse_rewrite_does_not_accumulate_after_network_switch(self):
+        _, first = control.command_for("git", ["pull"], "direct")
+        with mock.patch.dict(os.environ, first, clear=True):
+            _, second = control.command_for("git", ["pull"], "cn")
+        self.assertEqual(second["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual(second["GIT_CONFIG_KEY_1"],
+                         "url.https://proxy.example/https://github.com/.insteadOf")
+
+    def test_existing_proxy_origin_resolves_to_official_url_offline(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            subprocess.run([git, "init", temporary], check=True, capture_output=True)
+            subprocess.run([git, "-C", temporary, "remote", "add", "origin",
+                            "https://proxy.example/https://github.com/a/b.git"],
+                           check=True, capture_output=True)
+            command, environment = control.command_for(
+                "git", ["-C", temporary, "ls-remote", "--get-url", "origin"], "direct")
+            result = subprocess.run([git, *command[1:]], env=environment,
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.strip(), "https://github.com/a/b.git")
 
     def test_authenticated_requests_use_original_url(self):
         command, _ = control.command_for("curl", ["-H", "Authorization: Bearer test", "https://api.github.com/a"], "cn")
@@ -86,6 +111,11 @@ class NetworkArguments(unittest.TestCase):
             "/a path/checkout", "--branch", "main"])
         self.assertEqual(destination, Path("/a path/checkout").absolute())
         self.assertIsNone(control.clone_destination(["-C", "/a path", "pull", "--ff-only"]))
+
+    def test_clone_cleanup_respects_git_working_directory(self):
+        destination = control.clone_destination([
+            "-C", "parent", "-Cchild", "clone", "https://github.com/a/b.git", "checkout"])
+        self.assertEqual(destination, (Path.cwd() / "parent" / "child" / "checkout").absolute())
 
 
 class DownloadLifecycle(unittest.TestCase):

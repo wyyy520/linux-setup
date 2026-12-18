@@ -10,7 +10,7 @@
 curl -fL https://gh-proxy.org/https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-setup.sh -o setup.sh && bash setup.sh --cn
 ```
 
-下载命令中的代理负责获取脚本，`--cn` 控制脚本运行期间的下载源。两处需要分别指定。
+下载命令中的代理负责获取主脚本。脚本启动后自动检测 GitHub 直连，连接失败时自动使用代理下载终端子脚本、插件及 Caelestia 资源。你也可以直接使用 `bash setup.sh`，`--cn` 会额外配置国内软件源。
 
 ### 完整版与直连网络
 
@@ -74,7 +74,7 @@ curl -fL https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-termi
 
 ## 下载源与网络模式
 
-两个脚本默认使用直连地址。使用 `--cn` 后，GitHub 公开资源使用第三方 `gh-proxy.org`。可用 `FEDORA_GITHUB_PROXY` 指定 HTTPS 加速站。
+两个脚本默认自动检测 GitHub 网络，依次访问 Raw 子脚本地址和 GitHub 页面，每个地址最多等待 12 秒。任一地址失败时，后续 GitHub 公开资源自动使用第三方 `gh-proxy.org`。可用 `FEDORA_GITHUB_PROXY` 指定 HTTPS 加速站。`--cn` 直接启用 GitHub 代理，同时为完整版配置国内软件源。自动切换 GitHub 代理仅调整本次安装及子进程的 GitHub 下载。
 
 ```bash
 FEDORA_GITHUB_PROXY=https://gh-proxy.org bash setup.sh --cn
@@ -86,7 +86,7 @@ curl 缺失时，先通过现有仓库安装 curl 和 CA 证书，然后检查�
 
 DNF 仓库调整和 Cargo 镜像文件保存在系统或用户配置中。安装进程设置的 Git URL 重写、npm/Python 环境变量及临时 curl/wget 包装器作用于本次运行及其子进程。后续默认模式运行时，系统已有或此前保存的仓库配置仍会生效。
 
-Caelestia 入口先尝试原始地址。使用 `--cn` 且原始地址下载失败时，改用代理。默认模式失败时提示使用 `--cn` 重试。后续源码克隆、子模块和安装资源遵循所选网络模式，`--cn` 下的 GitHub 请求使用代理。Bitbucket、RPM Fusion 和 COPR 等站点仍需要能够访问。
+Caelestia 入口先尝试原始地址。自动检测已启用代理或指定 `--cn` 时，原始地址下载失败后改用代理。后续源码克隆、子模块和安装资源沿用本次运行的 GitHub 网络设置。Bitbucket、RPM Fusion 和 COPR 等站点仍需要能够访问。
 
 ## 中文输入法
 
@@ -165,4 +165,4 @@ bash terminal.sh --cn
 
 ## 验证范围
 
-本次审计通过 52 项语法与隔离逻辑检查，覆盖两个脚本的语法、直连及代理 URL、重复代理前缀、菜单勾选与退出、可选软件依赖、备份与恢复、仓库配置替换，以及本地 Caelestia 源码的兼容调整、调整后的 Bash 语法、编辑器备份和源码结构变化时停止。Fedora 安装、KDE 会话、输入法部署、KVM、Steam 和 Caelestia 的完整实机安装仍待验证。本地 ZIP 对应的远端提交版本尚未确认，运行时会检查实际下载的相关源码结构。
+本次审计通过 60 项语法与隔离逻辑检查，覆盖两个脚本的语法、直连及代理 URL、重复代理前缀、菜单勾选与退出、可选软件依赖、备份与恢复、仓库配置替换，以及本地 Caelestia 源码的兼容调整、调整后的 Bash 语法、编辑器备份和源码结构变化时停止。Fedora 安装、KDE 会话、输入法部署、KVM、Steam 和 Caelestia 的完整实机安装仍待验证。本地 ZIP 对应的远端提交版本尚未确认，运行时会检查实际下载的相关源码结构。

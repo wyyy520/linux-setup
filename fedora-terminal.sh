@@ -8,7 +8,7 @@ case ${1:-} in
     --help|-h)
         printf '%s\n' 'Usage: bash fedora-terminal.sh [--cn]' \
             'Installs Kitty, Zsh, five plugins and Starship Tokyo Night. Installs JetBrains Mono through DNF.' \
-            'Default downloads are direct. --cn enables GitHub acceleration via FEDORA_GITHUB_PROXY.'
+            'Automatically uses a GitHub proxy if direct access fails. --cn forces the proxy.'
         exit 0 ;;
 esac
 [[ $# == 0 ]] || { printf 'Unknown argument\n' >&2; exit 1; }
@@ -20,13 +20,6 @@ config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 plugin_home=$data_home/fedora-terminal/plugins
 proxy=direct
-if (( cn_mode )); then
-    proxy=${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}
-    proxy=${proxy%/}
-    [[ $proxy == https://* && $proxy != *[$'\r\n\t @?#']* ]] || {
-        printf 'FEDORA_GITHUB_PROXY must be an HTTPS proxy URL.\n' >&2; exit 1;
-    }
-fi
 export PATH="$HOME/.local/bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -71,6 +64,27 @@ printf '\nInstalling terminal packages...\n'
 sudo dnf install -y --setopt=install_weak_deps=False \
     kitty zsh fzf git-core curl ca-certificates util-linux util-linux-user tar jetbrains-mono-fonts
 mkdir -p -- "$plugin_home" "$HOME/.local/bin"
+
+if (( ! cn_mode )); then
+    for probe_url in \
+        https://raw.githubusercontent.com/wyyy520/linux-setup/main/fedora-terminal.sh \
+        https://github.com/starship/starship; do
+        if ! /usr/bin/curl -fsSL --connect-timeout 5 --max-time 12 \
+            --output /dev/null "$probe_url"; then
+            cn_mode=1
+            printf 'GitHub direct access failed. Enabling download proxy.\n'
+            break
+        fi
+    done
+fi
+if (( cn_mode )); then
+    proxy=${FEDORA_GITHUB_PROXY:-https://gh-proxy.org}
+    proxy=${proxy%/}
+    [[ $proxy == https://* && $proxy != *[$'\r\n\t @?#']* ]] || {
+        printf 'FEDORA_GITHUB_PROXY must be an HTTPS proxy URL.\n' >&2; exit 1;
+    }
+    printf 'GitHub download proxy %s\n' "$proxy"
+fi
 
 for repository in zsh-users/zsh-completions zsh-users/zsh-autosuggestions \
     zsh-users/zsh-syntax-highlighting Aloxaf/fzf-tab jeffreytse/zsh-vi-mode; do

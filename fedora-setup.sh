@@ -651,6 +651,43 @@ if 'JetBrainsMono.zip' not in font_block or 'elif ! unzip' not in font_block:
 packages = packages[:font_start] + packages[font_end:]
 changes[packages_path] = packages
 
+download_path = root / "scripts/lib/download.sh"
+download_source = download_path.read_text(encoding="utf-8")
+download_source = replace_once(download_source, 'fetch_asset() {', '''# Route public GitHub downloads explicitly while retaining system curl and digest checks.
+personal_curl() {
+    local curl argument authenticated=0
+    local -a arguments=()
+    curl="$(system_tool curl)"
+    for argument in "$@"; do
+        case "$argument" in
+            *Authorization:*|*authorization:*|--oauth2-bearer|--user|-u) authenticated=1 ;;
+        esac
+    done
+    for argument in "$@"; do
+        if [[ $authenticated == 0 && -n ${FEDORA_GITHUB_PROXY:-} ]]; then
+            case "$argument" in
+                https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*)
+                    argument="${FEDORA_GITHUB_PROXY%/}/$argument" ;;
+            esac
+        fi
+        arguments+=("$argument")
+    done
+    "$curl" "${arguments[@]}"
+}
+
+fetch_asset() {''')
+# Replace the two original calls, keeping the helper's system curl invocation intact.
+download_source = replace_once(download_source,
+    '    "$curl" -fsSL --connect-timeout 10 "$@" "$url" -o "$dest"',
+    '    personal_curl -fsSL --connect-timeout 10 "$@" "$url" -o "$dest"')
+download_source = replace_once(download_source,
+    'release_json="$("$curl" -fsSL "${auth[@]}" "$api" 2>/dev/null || true)"',
+    'release_json="$(personal_curl -fsSL "${auth[@]}" "$api" 2>/dev/null || true)"')
+changes[download_path] = download_source
+changes[packages_path] = replace_once(changes[packages_path],
+    'release_json="$("$curl" -fsSL "https://api.github.com/repos/Bali10050/Darkly/releases/tags/v${DARKLY_VERSION}" 2>/dev/null || true)"',
+    'release_json="$(personal_curl -fsSL "https://api.github.com/repos/Bali10050/Darkly/releases/tags/v${DARKLY_VERSION}" 2>/dev/null || true)"')
+
 deploy_path = root / "scripts/03-deploy-configs.sh"
 deploy = deploy_path.read_text(encoding="utf-8")
 deploy = replace_once(deploy, 'for config in btop foot kitty micro; do',
@@ -703,7 +740,7 @@ changes[menu_path] = json.dumps(menu, ensure_ascii=False, indent=2) + "\n"
 for path, content in changes.items():
     path.write_text(content, encoding="utf-8")
 CAELESTIA_PY
-    for adapted_script in installer/distro/fedora/packages.sh scripts/03-deploy-configs.sh scripts/11-optional-apps.sh; do
+    for adapted_script in installer/distro/fedora/packages.sh scripts/lib/download.sh scripts/03-deploy-configs.sh scripts/11-optional-apps.sh; do
         bash -n "$caelestia_dir/$adapted_script"
     done
     printf 'Caelestia 源码和后续维护目录 %s\n' "$caelestia_dir"

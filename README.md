@@ -86,7 +86,7 @@ curl 缺失时，先通过现有仓库安装 curl 和 CA 证书，然后检查�
 
 DNF 仓库调整和 Cargo 镜像文件保存在系统或用户配置中。安装进程设置的 Git URL 重写、npm/Python 环境变量及临时 curl/wget 包装器作用于本次运行及其子进程。后续默认模式运行时，系统已有或此前保存的仓库配置仍会生效。
 
-Caelestia 入口先尝试原始地址。使用 `--cn` 且原始地址下载失败时，改用代理。默认模式失败时提示使用 `--cn` 重试。
+Caelestia 入口先尝试原始地址。使用 `--cn` 且原始地址下载失败时，改用代理。默认模式失败时提示使用 `--cn` 重试。后续源码克隆、子模块和安装资源遵循所选网络模式，`--cn` 下的 GitHub 请求使用代理。Bitbucket、RPM Fusion 和 COPR 等站点仍需要能够访问。
 
 ## 中文输入法
 
@@ -96,11 +96,29 @@ KDE Wayland 使用 KWin 输入法入口启动 Fcitx 5。完成后请注销并重
 
 ## Caelestia 与已有配置
 
-Caelestia 使用自己的交互式菜单。上游可能同时管理软件、字体、Shell 和编辑器配置，需要结合它的当前清单选择组件。
+已依据本次提供的 `caelestia-main` 源码核对 Fedora 软件清单、配置部署、字体下载和编辑器集成。选择 Caelestia 后，脚本下载带子模块的源码，在独立安装目录内应用兼容调整，再运行其交互式安装器。
+
+| 重合项目 | 合并方式 |
+| --- | --- |
+| Starship | 复用现有可执行文件，覆盖完整安装及单独 Shell 软件组的检测，沿用 Tokyo Night 预设 |
+| Kitty | 终端脚本统一配置 JetBrains Mono、15 号字及 Tokyo Night，跳过上游 Kitty 配置部署 |
+| JetBrains Mono | 统一通过 DNF 安装，移除上游 JetBrainsMono.zip 下载、等待及解压步骤 |
+| Zsh 与 Fish | 上游菜单默认 Zsh，Fish 默认关闭，安装器返回后恢复进入前的登录 Shell |
+| btop、fastfetch、ripgrep、Git、Python | 复用 RPM 已安装检查，保留桌面运行及构建需要的包 |
+| VS Code / VSCodium | 编辑器安装由完整版菜单负责，上游对应选项仅对已有编辑器应用设置、快捷键和扩展 |
+| 桌面字体 | 默认关闭上游全局字体应用，保留 Material Symbols、Cascadia 等桌面图标和主题字体 |
+
+本次源码中的 Fedora 软件清单和可选应用步骤没有批量安装 Node.js、Bun、uv、Neovim 或 TeXstudio 的步骤。这些软件继续由完整版菜单控制。Caelestia 需要的 Qt/KDE 开发包、CMake、编译工具及 Python 运行依赖会随桌面组件安装。
+
+Caelestia 菜单里的 Fish、默认 Shell、全局字体及整机更新仍可手动调整。脚本将 `SKIP_SYSTEM_UPDATE` 默认设为开启，常规软件安装仍会处理必要的包依赖。VS Code 美化选项默认关闭，开启后会先备份已有的 `settings.json` 和 `keybindings.json`，再应用设置、快捷键和扩展。编辑器文件备份位于 Caelestia 桌面配置备份目录下的 `editors/`。
 
 脚本在运行 Caelestia 前保存现有 Zsh、Kitty、Starship 和 Fcitx 5 输入组配置，安装器返回后恢复这些文件，同时恢复原来的登录 Shell 和已设置的 KWin 输入法入口。安装器返回错误时也会尝试恢复，快照保留在本次备份目录。
 
-目前无法下载 Caelestia 的当前完整源码，其编程组件清单及跨安装器的重复项目仍待核对。相同软件的 DNF 安装可复用已安装的软件包，上游通过脚本、其他包管理器或源码安装的项目需要逐项检查。收到上游源码后才能确定自动合并规则。
+Caelestia 仍会下载桌面组件及主题字体、启用 COPR 和 RPM Fusion，并可能替换 FFmpeg 编解码包。美化阶段下载量和编译开销较大，慢速虚拟机可先运行终端简化版。普通 JetBrains Mono 的 Nerd Font 专用图标可能回退到其他字体。
+
+每次美化运行都会保留一个 `~/.local/share/fedora-personal-setup/caelestia-随机串/` 目录，供已安装的桌面组件和维护命令使用。该目录含本脚本的兼容调整，重新应用整套配置请运行本仓库脚本。直接运行上游更新器可能覆盖这些调整。源码 ZIP 的 `src/dots` 等子模块可能为空，实际安装仍需下载子模块。
+
+兼容调整会检查预期源码结构，发现结构变化即停止并提示重新审计。运行时的上游提交号记录在 `caelestia-revision.txt`，便于定位版本。
 
 ## 参数
 
@@ -131,6 +149,8 @@ bash terminal.sh --cn
 | 原 Neovim 配置 | 完整版备份目录下的 `nvim` |
 | Fedora 仓库配置 | 完整版备份目录下的 `system/` |
 | 美化前配置快照 | 完整版备份目录下的 `before-caelestia/` |
+| Caelestia 桌面配置备份 | 完整版备份目录下的 `caelestia-upstream/年月日_时分秒/` |
+| Caelestia 源码版本 | 完整版备份目录下的 `caelestia-revision.txt` |
 
 设置 `XDG_STATE_HOME` 时，备份根目录跟随该变量。终端备份的 `files/` 下按原绝对路径保存配置，`manifest.tsv` 每行记录原路径和备份路径。恢复前先检查索引和备份内容，再将需要的文件复制回原位置。
 
@@ -145,4 +165,4 @@ bash terminal.sh --cn
 
 ## 验证范围
 
-本次审计通过 33 项语法与隔离逻辑检查，覆盖直连及代理 URL、重复代理前缀、菜单勾选与退出、可选软件依赖、备份与恢复、仓库配置替换。Fedora 安装、KDE 会话、输入法部署、KVM、Steam 和 Caelestia 的完整实机安装仍待验证。上游组件去重仍需要当前源码清单。
+本次审计通过 52 项语法与隔离逻辑检查，覆盖两个脚本的语法、直连及代理 URL、重复代理前缀、菜单勾选与退出、可选软件依赖、备份与恢复、仓库配置替换，以及本地 Caelestia 源码的兼容调整、调整后的 Bash 语法、编辑器备份和源码结构变化时停止。Fedora 安装、KDE 会话、输入法部署、KVM、Steam 和 Caelestia 的完整实机安装仍待验证。本地 ZIP 对应的远端提交版本尚未确认，运行时会检查实际下载的相关源码结构。

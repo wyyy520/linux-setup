@@ -562,8 +562,12 @@ PY
 fi
 
 if [[ ${selected[caelestia]:-0} == 1 ]]; then
-    step '运行 Caelestia KDE 官方交互式安装器'
-    printf '菜单中 Shell / Default shell 请选择 zsh，Packages / Fish shell 可关闭。\n'
+    step '准备 Caelestia KDE 集成安装器'
+    export PATH="$HOME/.local/bin:$PATH"
+    if ! rpm -q jetbrains-mono-fonts >/dev/null 2>&1; then
+        sudo dnf install -y jetbrains-mono-fonts
+    fi
+    printf '菜单默认使用 Zsh，关闭 Fish 和整机更新。VS Code 选项仅配置已安装的编辑器。\n'
     printf '选择安装及所需美化组件，完成后退出安装器返回本脚本。\n'
     caelestia_url=https://raw.githubusercontent.com/caelestia-kde/caelestia/main/install.sh
     # Probe the original URL even in CN mode. Proxy fallback requires --cn.
@@ -576,6 +580,113 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
         download "$caelestia_url" "$work_dir/caelestia-install.sh"
     fi
     sh -n "$work_dir/caelestia-install.sh"
+    # Keep the adapted checkout at a stable location for installed launchers.
+    # Each run gets its own checkout, so upstream updates cannot overwrite patches.
+    caelestia_dir=$(mktemp -d "$data_dir/caelestia-XXXXXXXX")
+    git clone --depth 1 --recurse-submodules --shallow-submodules \
+        https://github.com/caelestia-kde/caelestia.git "$caelestia_dir"
+    git -C "$caelestia_dir" rev-parse HEAD > "$backup_dir/caelestia-revision.txt"
+    python3 - "$caelestia_dir" <<'CAELESTIA_PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+changes = {}
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise SystemExit("Caelestia source changed. Integration needs review: " + old[:100])
+    return text.replace(old, new, 1)
+
+
+packages_path = root / "installer/distro/fedora/packages.sh"
+packages = packages_path.read_text(encoding="utf-8")
+# The terminal stage installs Starship outside RPM. Reuse it in every package group.
+shell_array = re.search(r"SHELL_PACKAGES=\((.*?)\)", packages, re.S)
+if shell_array is None or shell_array.group(1).split().count("starship") != 1:
+    raise SystemExit("Caelestia shell package list needs review.")
+array_end = shell_array.end()
+packages = packages[:array_end] + '''
+if command -v starship >/dev/null 2>&1; then
+    _personal_shell_packages=()
+    for _personal_package in "${SHELL_PACKAGES[@]}"; do
+        [[ "$_personal_package" == starship ]] || _personal_shell_packages+=("$_personal_package")
+    done
+    SHELL_PACKAGES=("${_personal_shell_packages[@]}")
+fi
+''' + packages[array_end:]
+packages = replace_once(packages,
+    'fetch_asset "https://github.com/ryanoasis/nerd-fonts/releases/download/v${NERD_FONTS_VERSION}/JetBrainsMono.zip" "$font_tmp/JetBrainsMono.zip" &\n_pid_jb=$!',
+    '# JetBrains Mono is provided by Fedora jetbrains-mono-fonts.')
+packages = replace_once(packages, '_jb_status=0\n', '')
+packages = replace_once(packages, 'wait "$_pid_jb" || _jb_status=$?\n', '')
+font_start = packages.index('if [[ "$_jb_status" -ne 0 ]]; then')
+font_end = packages.index('\nfi', font_start) + len('\nfi')
+font_block = packages[font_start:font_end]
+if 'JetBrainsMono.zip' not in font_block or 'elif ! unzip' not in font_block:
+    raise SystemExit("Caelestia JetBrains font installer needs review.")
+packages = packages[:font_start] + packages[font_end:]
+changes[packages_path] = packages
+
+deploy_path = root / "scripts/03-deploy-configs.sh"
+deploy = deploy_path.read_text(encoding="utf-8")
+deploy = replace_once(deploy, 'for config in btop foot kitty micro; do',
+                      'for config in btop foot micro; do')
+starship_start = deploy.index('if [[ -f "$DOTS_DIR/starship.toml" ]]; then')
+starship_end = deploy.index('\ninfo "Deploying bridge files', starship_start)
+starship_block = deploy[starship_start:starship_end]
+if starship_block.count('cp "$DOTS_DIR/starship.toml"') != 2:
+    raise SystemExit("Caelestia Starship configuration deployment needs review.")
+deploy = deploy[:starship_start] + '# Starship is configured by fedora-terminal.sh.\n' + deploy[starship_end:]
+changes[deploy_path] = deploy
+
+apps_path = root / "scripts/11-optional-apps.sh"
+apps = apps_path.read_text(encoding="utf-8")
+for line in ('    install_if_missing code visual-studio-code-bin || true\n',
+             '    install_if_missing codium vscodium-bin || true\n'):
+    apps = replace_once(apps, line, '')
+apps = replace_once(apps,
+    '        if command -v "$bin" >/dev/null 2>&1; then\n',
+    '''        if command -v "$bin" >/dev/null 2>&1; then
+            local personal_backup="${BACKUP_DIR:?BACKUP_DIR not set}/editors/$cfgdir/User"
+            local personal_file
+            mkdir -p "$personal_backup"
+            for personal_file in settings.json keybindings.json; do
+                if [[ -e "$HOME/.config/$cfgdir/User/$personal_file" ]]; then
+                    cp -a -- "$HOME/.config/$cfgdir/User/$personal_file" "$personal_backup/$personal_file"
+                fi
+            done
+''')
+changes[apps_path] = apps
+
+menu_path = root / "installer/data/menu.json"
+menu = json.loads(menu_path.read_text(encoding="utf-8"))
+defaults = {"INSTALL_FISH": False, "DEFAULT_SHELL": "zsh",
+            "APPLY_FONTS": False, "SKIP_SYSTEM_UPDATE": True}
+found = set()
+for section in menu["menu"]:
+    for item in section.get("items", []):
+        key = item.get("id")
+        if key in defaults:
+            item["default"] = defaults[key]
+            found.add(key)
+        if key == "INSTALL_VSCODE":
+            item["help"] = "Apply settings and theme to existing VS Code/VSCodium installations."
+if found != set(defaults):
+    raise SystemExit("Caelestia installer menu needs review.")
+changes[menu_path] = json.dumps(menu, ensure_ascii=False, indent=2) + "\n"
+
+# Validate all expected structures before modifying this managed checkout.
+for path, content in changes.items():
+    path.write_text(content, encoding="utf-8")
+CAELESTIA_PY
+    for adapted_script in installer/distro/fedora/packages.sh scripts/03-deploy-configs.sh scripts/11-optional-apps.sh; do
+        bash -n "$caelestia_dir/$adapted_script"
+    done
+    printf 'Caelestia 源码和后续维护目录 %s\n' "$caelestia_dir"
     mkdir -p "$backup_dir/before-caelestia"
     : > "$backup_dir/before-caelestia/files.txt"
     for destination in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.config/kitty/kitty.conf" "$HOME/.config/starship.toml" "$HOME/.config/fcitx5/profile"; do
@@ -589,7 +700,8 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     caelestia_input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod || true)
     caelestia_restore_pending=1
     # 安装器需要当前桌面用户、会话环境和 TTY。
-    if sh "$work_dir/caelestia-install.sh"; then
+    if BACKUP_DIR="$backup_dir/caelestia-upstream/$(date +%Y%m%d_%H%M%S)" \
+        sh "$caelestia_dir/install.sh"; then
         restore_caelestia_configs
     else
         installer_status=$?
@@ -598,6 +710,8 @@ if [[ ${selected[caelestia]:-0} == 1 ]]; then
     fi
 fi
 
+[[ ! -d $backup_dir/caelestia-upstream ]] || printf 'Caelestia 桌面配置备份 %s\n' "$backup_dir/caelestia-upstream"
+[[ -z ${caelestia_dir:-} ]] || printf 'Caelestia 安装及维护目录 %s\n' "$caelestia_dir"
 step '本次脚本执行完成'
 printf '个人配置备份 %s\n' "$backup_dir"
 [[ ! -d $backup_dir/terminal ]] || printf '终端配置备份 %s\n' "$backup_dir/terminal"
